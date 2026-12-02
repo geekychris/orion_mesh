@@ -14,8 +14,12 @@ fn curve25519_dalek_is_not_vulnerable_to_rustsec_2026_0620() {
     let lockfile = fs::read_to_string(&lockfile_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", lockfile_path.display()));
 
-    let version = resolved_version(&lockfile, "curve25519-dalek")
-        .unwrap_or_else(|| panic!("curve25519-dalek not found in {}", lockfile_path.display()));
+    // If curve25519-dalek is absent from the lockfile entirely, the advisory
+    // no longer applies -- there's no vulnerable code in the dependency
+    // graph to resolve to any version. Only fail when it's present below 5.1.0.
+    let Some(version) = resolved_version(&lockfile, "curve25519-dalek") else {
+        return;
+    };
 
     let (major, minor) = parse_major_minor(&version);
     assert!(
