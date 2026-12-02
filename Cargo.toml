@@ -47,7 +47,24 @@ serde_yaml_ng = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
-async-nats = "0.53"
+# Default features minus "nkeys": orion-mesh uses shared-token auth only
+# (never nkey/JWT), and nkeys pulls in ed25519-dalek -> curve25519-dalek
+# 4.1.3, vulnerable to RUSTSEC-2026-0620. Dropping the unused feature
+# removes the whole chain from Cargo.lock instead of waiting on a fix.
+async-nats = { version = "0.53", default-features = false, features = [
+    "server_2_10",
+    "server_2_11",
+    "server_2_12",
+    "server_2_14",
+    "service",
+    "ring",
+    "jetstream",
+    "crypto",
+    "object-store",
+    "kv",
+    "websockets",
+    "nuid",
+] }
 
 axum = "0.7"
 tower = "0.5"
