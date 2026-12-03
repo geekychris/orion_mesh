@@ -1,38 +1,14 @@
-# Jenkins pr-check build file (cloud-stack). Mirrors .github/workflows/ci.yml.
-# NOTE: the cloud-stack schema doc (docs/SDLC_WORKFLOWS.md) was not reachable when
-# this was written; keys (stack/env/setup/build/test/verify) are inferred.
-stack: rust
-
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-
+# Jenkins pr-check build file (cloud-stack schema). Mirrors .github/workflows/ci.yml.
+# Steps are single shell strings under `commands:`; env lives under environment.env.
 # Needs a C compiler/linker (cc) on the agent; rust-version >= 1.94 (Cargo.toml).
-# Idempotent: a no-op when a suitable toolchain is already installed.
-setup:
-  - |
-    export PATH="$HOME/.cargo/bin:$PATH"
-    if ! command -v cargo >/dev/null 2>&1; then
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-      export PATH="$HOME/.cargo/bin:$PATH"
-    fi
-    rustup component add rustfmt clippy
-
-build:
-  - cargo build --workspace --locked
-
-test:
-  - cargo test --workspace --locked
-
-# Same checks as GitHub Actions, in CI order.
-# Deliberately left out (need services/devices/long builds):
-#  - NATS service: CI provisions nats:2.10; default tests do not need it.
-#  - wasm feature tests: `cargo test -p orion-runtime --features wasm` (needs wasmtime, long build).
-#  - docker test: `cargo test -p orion-runtime -- --ignored docker_adapter_launches_hello_world` (needs a docker daemon).
-#  - #[ignore]d live tests (kafka, opensearch, prom-scrape, sqlite-tap): need live services;
-#    run locally with `cargo test --workspace -- --ignored` against those services.
-verify:
-  - cargo fmt --all -- --check
-  - cargo clippy --workspace --all-targets --locked -- -D warnings
-  - cargo build --workspace --locked
-  - cargo test --workspace --locked
+# Not run here (need services/devices/long builds): NATS, wasm feature tests,
+# docker test, and #[ignore]d live tests (see .github/workflows/ci.yml).
+stack: generic
+commands:
+  setup: export PATH="$HOME/.cargo/bin:$PATH"; command -v cargo >/dev/null 2>&1 || curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; export PATH="$HOME/.cargo/bin:$PATH"; rustup component add rustfmt clippy; cargo fetch --locked
+  build: export PATH="$HOME/.cargo/bin:$PATH"; cargo build --workspace --locked
+  test: export PATH="$HOME/.cargo/bin:$PATH"; cargo test --workspace --locked
+  verify: export PATH="$HOME/.cargo/bin:$PATH"; cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo build --workspace --locked && cargo test --workspace --locked
+environment:
+  env:
+    CARGO_TERM_COLOR: always
