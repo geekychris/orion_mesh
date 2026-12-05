@@ -3,7 +3,7 @@
 # Needs a C compiler/linker (cc) on the agent; rust-version >= 1.94 (Cargo.toml).
 # Not run here (need services/devices/long builds): NATS, wasm feature tests,
 # docker test, and #[ignore]d live tests (see .github/workflows/ci.yml).
-stack: generic
+stack: rust-cargo
 commands:
   setup: export PATH="$HOME/.cargo/bin:$PATH"; command -v cargo >/dev/null 2>&1 || curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; export PATH="$HOME/.cargo/bin:$PATH"; rustup component add rustfmt clippy; cargo fetch --locked
   build: export PATH="$HOME/.cargo/bin:$PATH"; cargo build --workspace --locked
