@@ -24,6 +24,7 @@ const KNOWN_STACKS: &[&str] = &[
     "maven-library",
     "python-library",
     "react-plugin",
+    "rust-cargo",
     "spring-boot-postgres",
     "swift-apple-app",
     "swift-macos-app",
