@@ -54,7 +54,7 @@ other binaries; the agent binary is the only one you'll actually use).
    Set NATS to listen on `0.0.0.0` (or a specific interface) so other
    hosts can reach it.
 2. **Set `NATS_URL` on the agents** to point at the control host.
-3. **Use a real cluster token** instead of `ORION_AUTH_DISABLED=1`.
+3. **Use a real cluster token** instead of `ORION_AUTH_DISABLED=1` (the controller refuses disabled auth on non-loopback binds). Hand out `ORION_READ_TOKEN` / `ORION_SUBMIT_TOKEN` for least privilege; see [auth-design.md](auth-design.md).
 
 Defaults are dev-friendly; production needs all three flipped.
 

@@ -119,6 +119,51 @@ fn empty_token_file_is_missing() {
     assert!(matches!(err, AuthError::MissingToken));
 }
 
+#[test]
+fn disabled_auth_refused_on_non_loopback_bind() {
+    let lo: std::net::SocketAddr = "127.0.0.1:7878".parse().unwrap();
+    let any: std::net::SocketAddr = "0.0.0.0:7878".parse().unwrap();
+    assert!(ensure_disabled_allowed(&AuthMode::Disabled, lo).is_ok());
+    assert!(matches!(
+        ensure_disabled_allowed(&AuthMode::Disabled, any),
+        Err(AuthError::DisabledNonLoopback(_))
+    ));
+    assert!(ensure_disabled_allowed(&AuthMode::Enforce("t".into()), any).is_ok());
+}
+
+#[test]
+fn scoped_tokens_loaded_from_env() {
+    let env = EnvScope::new(&[
+        ENV_DISABLED,
+        ENV_TOKEN,
+        ENV_READ_TOKEN,
+        ENV_SUBMIT_TOKEN,
+        "ORION_TOKEN_FILE",
+    ]);
+    env.set(ENV_TOKEN, "adm");
+    env.set(ENV_READ_TOKEN, "rd");
+    let m = AuthMode::from_env().unwrap();
+    assert_eq!(m.scope_of("adm"), Some(Scope::Admin));
+    assert_eq!(m.scope_of("rd"), Some(Scope::Read));
+    assert_eq!(m.scope_of("nope"), None);
+}
+
+#[test]
+fn required_scope_mapping() {
+    assert_eq!(Scope::required("GET", "/v1/nodes"), Scope::Read);
+    assert_eq!(Scope::required("POST", "/v1/find"), Scope::Read);
+    assert_eq!(
+        Scope::required("POST", "/v1/resources/apply"),
+        Scope::Submit
+    );
+    assert_eq!(Scope::required("POST", "/v1/dispatch/a/b"), Scope::Submit);
+    assert_eq!(Scope::required("DELETE", "/v1/resources/a/b"), Scope::Admin);
+    assert_eq!(
+        Scope::required("POST", "/v1/control/a/b/stop"),
+        Scope::Admin
+    );
+}
+
 // ---------------------------------------------------------------- axum middleware
 
 #[cfg(feature = "axum")]
@@ -142,6 +187,70 @@ mod middleware {
                 crate::http::require_bearer,
             ))
             .with_state(mode)
+    }
+
+    fn scoped() -> AuthMode {
+        AuthMode::Scoped {
+            admin: "adm".into(),
+            submit: Some("sub".into()),
+            read: Some("rd".into()),
+        }
+    }
+
+    async fn call(method: &str, uri: &str, token: &str) -> StatusCode {
+        use axum::routing::any;
+        let mode = scoped();
+        let r = Router::new()
+            .route("/v1/*rest", any(|| async { "ok" }))
+            .layer(from_fn_with_state(
+                mode.clone(),
+                crate::http::require_bearer,
+            ))
+            .with_state(mode);
+        let req = Request::builder()
+            .uri(uri)
+            .method(method)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        r.oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn read_token_cannot_submit_or_run_workloads() {
+        assert_eq!(call("GET", "/v1/nodes", "rd").await, StatusCode::OK);
+        assert_eq!(
+            call("POST", "/v1/resources/apply", "rd").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("POST", "/v1/dispatch/job/x", "rd").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("POST", "/v1/control/job/x/stop", "rd").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_token_can_dispatch_but_not_delete() {
+        assert_eq!(
+            call("POST", "/v1/dispatch/job/x", "sub").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("DELETE", "/v1/resources/job/x", "sub").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("DELETE", "/v1/resources/job/x", "adm").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("GET", "/v1/nodes", "bad").await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     async fn send(router: Router, header: Option<&str>) -> (StatusCode, String) {
