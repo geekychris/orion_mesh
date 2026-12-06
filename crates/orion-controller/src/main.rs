@@ -427,6 +427,8 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let auth = AuthMode::from_env().context("loading cluster auth")?;
+    orion_auth::ensure_disabled_allowed(&auth, args.bind)
+        .context("refusing insecure auth configuration")?;
     info!(
         nats_url = %args.nats_url,
         bind = %args.bind,
