@@ -242,10 +242,10 @@ Hybrid namespace: wide control plane (per-node subjects, NATS subject-side filte
 ```mermaid
 flowchart LR
     subgraph CorePub["Core NATS (ephemeral)"]
-        HB["orion.heartbeat<br/>slim, every ~5s"]
-        INV["orion.node.inventory<br/>full snapshot on change"]
+        HB["orion.heartbeat.{node}<br/>slim, every ~5s"]
+        INV["orion.node.inventory.{node}<br/>full snapshot on change"]
         CAP["orion.capabilities<br/>per-service"]
-        HEALTH["orion.service.health<br/>periodic probe result"]
+        HEALTH["orion.service.health.{node}<br/>periodic probe result"]
         LOG["orion.logs.{node}<br/>line stream"]
         MET["orion.metrics.{node}<br/>sample batches"]
     end

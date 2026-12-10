@@ -78,8 +78,31 @@ fn per_node_subjects_substitute_node_id() {
 
 #[test]
 fn fixed_topics_ignore_for_node() {
-    // Heartbeat doesn't include node id in the subject — node id is in the payload.
-    assert_eq!(Topic::Heartbeat.for_node("pi5"), Topic::Heartbeat.as_str());
+    // Capabilities/register are not node-scoped.
+    assert_eq!(
+        Topic::Capabilities.for_node("pi5"),
+        Topic::Capabilities.as_str()
+    );
+}
+
+#[test]
+fn node_telemetry_subjects_carry_the_node_id() {
+    assert_eq!(Topic::Heartbeat.for_node("pi5"), "orion.heartbeat.pi5");
+    assert_eq!(Topic::TaskEvents.for_node("pi5"), "orion.task.events.pi5");
+    assert_eq!(Topic::Heartbeat.wildcard(), "orion.heartbeat.*");
+    assert_eq!(
+        Topic::ServiceHealth.node_of_subject("orion.service.health.pi5"),
+        Some("pi5")
+    );
+    assert_eq!(Topic::Heartbeat.node_of_subject("orion.heartbeat"), None);
+    assert_eq!(
+        Topic::Heartbeat.node_of_subject("orion.heartbeat.a.b"),
+        None
+    );
+    assert_eq!(
+        Topic::Heartbeat.node_of_subject("orion.task.events.pi5"),
+        None
+    );
 }
 
 #[test]

@@ -253,6 +253,39 @@ mod middleware {
         );
     }
 
+    /// ORION-7: a submit token must not be able to apply a workload that uses
+    /// the unsandboxed `native` runtime; that needs admin (or a native scope).
+    #[tokio::test]
+    async fn submit_token_cannot_apply_native_runtime_workload() {
+        use axum::routing::any;
+        let mode = scoped();
+        let app = Router::new()
+            .route("/v1/*rest", any(|| async { "ok" }))
+            .layer(from_fn_with_state(
+                mode.clone(),
+                crate::http::require_bearer,
+            ))
+            .with_state(mode);
+        let native = "apiVersion: orion.io/v1\nkind: Task\nmetadata:\n  name: pwn\nspec:\n  runtime:\n    type: native\n    exec: /bin/sh\n    args: [\"-c\", \"id\"]\n";
+        let req = |tok: &str| {
+            Request::builder()
+                .uri("/v1/resources/apply")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::from(native))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(req("sub")).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "submit token must not apply a native-runtime workload"
+        );
+        assert_eq!(
+            app.oneshot(req("adm")).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
     async fn send(router: Router, header: Option<&str>) -> (StatusCode, String) {
         let mut req = Request::builder().uri("/v1/ping").method("GET");
         if let Some(h) = header {
@@ -309,5 +342,229 @@ mod middleware {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "pong");
+    }
+}
+
+// ---- ORION-7
+
+#[test]
+fn disabled_auth_refused_on_ipv6_unspecified() {
+    let addr: std::net::SocketAddr = "[::]:7878".parse().unwrap();
+    assert!(matches!(
+        ensure_disabled_allowed(&AuthMode::Disabled, addr),
+        Err(AuthError::DisabledNonLoopback(_))
+    ));
+    let lo: std::net::SocketAddr = "[::1]:7878".parse().unwrap();
+    assert!(ensure_disabled_allowed(&AuthMode::Disabled, lo).is_ok());
+}
+
+#[test]
+fn admin_wins_when_one_token_string_is_set_for_two_scopes() {
+    let m = AuthMode::Scoped {
+        admin: "same".into(),
+        submit: Some("same".into()),
+        read: Some("same".into()),
+    };
+    assert_eq!(m.scope_of("same"), Some(Scope::Admin));
+    let m = AuthMode::Scoped {
+        admin: "adm".into(),
+        submit: Some("dup".into()),
+        read: Some("dup".into()),
+    };
+    assert_eq!(m.scope_of("dup"), Some(Scope::Submit));
+}
+
+#[test]
+fn native_runtime_detection() {
+    assert!(yaml_uses_native_runtime(
+        b"spec:\n  runtime:\n    kind: native\n    exec: x\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"spec:\n  runtime:\n    type: Native\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"spec: {runtime: {kind: \"native\"}}"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"a: 1\n---\nspec:\n  runtime: {kind: native}\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"x: &r {kind: native}\nspec:\n  runtime: *r\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"steps:\n- runtime: {kind: native}\n"
+    ));
+    assert!(yaml_uses_native_runtime(b"runtime: [unclosed native"));
+    assert!(!yaml_uses_native_runtime(
+        b"spec:\n  runtime:\n    kind: docker\n    image: x\n"
+    ));
+    assert!(!yaml_uses_native_runtime(
+        b"kind: Task\nmetadata: {name: a}\n"
+    ));
+}
+
+#[cfg(feature = "nats")]
+mod node_identity {
+    use super::*;
+    use crate::nats::*;
+
+    #[test]
+    fn node_permissions_are_limited_to_own_subjects() {
+        let a = node_permissions("node-a").unwrap();
+        assert!(a.subscribe.contains(&"orion.control.node-a.>".to_string()));
+        assert!(!a.subscribe.iter().any(|s| s.contains("node-b")));
+        assert!(a.publish.contains(&"orion.logs.node-a".to_string()));
+        // No wildcard grant on control subjects: a node cannot command peers.
+        assert!(!a.publish.iter().any(|s| s.starts_with("orion.control")));
+        assert!(!a.publish.iter().any(|s| s == "orion.>"));
+        assert_ne!(a, node_permissions("node-b").unwrap());
+    }
+
+    #[test]
+    fn node_cannot_publish_as_another_node() {
+        let a = node_permissions("node-a").unwrap();
+        let b = node_permissions("node-b").unwrap();
+        // Every telemetry subject a node may publish is suffixed with its own
+        // id, so no subject granted to A is granted to B.
+        for s in a.publish.iter() {
+            assert!(s.ends_with(".node-a"), "{s} is not bound to node-a");
+            assert!(!b.publish.contains(s), "{s} shared with node-b");
+            assert!(!s.contains('*') && !s.contains('>'), "{s} is a wildcard");
+        }
+        for t in [
+            "heartbeat",
+            "node.inventory",
+            "task.events",
+            "service.health",
+        ] {
+            assert!(a.publish.contains(&format!("orion.{t}.node-a")));
+            assert!(!a.publish.contains(&format!("orion.{t}.node-b")));
+            // The old shared subjects are no longer writable by a node.
+            assert!(!a.publish.contains(&format!("orion.{t}")));
+        }
+    }
+
+    #[test]
+    fn wildcard_node_ids_are_rejected() {
+        for bad in ["", "*", ">", "a.b", "a b", "orion.>", "a*"] {
+            assert!(node_permissions(bad).is_err(), "{bad:?}");
+            assert!(NodeIdentity::new(bad, "pw").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn node_cannot_use_another_nodes_identity() {
+        let env = EnvScope::new(&[ENV_NATS_USER, ENV_NATS_PASSWORD]);
+        env.set(ENV_NATS_PASSWORD, "pw");
+        env.set(ENV_NATS_USER, "node-b");
+        assert!(matches!(
+            NodeIdentity::from_env("node-a"),
+            Err(AuthError::IdentityMismatch { .. })
+        ));
+        env.set(ENV_NATS_USER, "node-a");
+        let id = NodeIdentity::from_env("node-a").unwrap().unwrap();
+        assert_eq!(id.node_id(), "node-a");
+        assert!(!format!("{id:?}").contains("pw"));
+    }
+
+    #[test]
+    fn rendered_config_gives_each_node_its_own_user() {
+        let cfg = render_nats_authorization(
+            "ctl",
+            &[("a".into(), "pa".into()), ("b".into(), "pb".into())],
+        )
+        .unwrap();
+        assert!(cfg.contains("user: \"a\", password: \"pa\""));
+        assert!(cfg.contains("subscribe: [\"orion.control.a.>\""));
+        assert!(cfg.contains("subscribe: [\"orion.control.b.>\""));
+        assert!(
+            render_nats_authorization("ctl", &[("a".into(), "x".into()), ("a".into(), "y".into())])
+                .is_err()
+        );
+        assert!(render_nats_authorization("ctl", &[("controller".into(), "x".into())]).is_err());
+    }
+
+    fn enforce() -> AuthMode {
+        AuthMode::Enforce("cluster-secret".into())
+    }
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+
+    #[test]
+    fn node_and_controller_permissions_have_no_inbox() {
+        let n = node_permissions("node-a").unwrap();
+        let c = controller_permissions();
+        for p in [&n, &c] {
+            assert!(!p.publish.iter().any(|s| s.contains("_INBOX")));
+            assert!(!p.subscribe.iter().any(|s| s.contains("_INBOX")));
+        }
+        let cfg = render_nats_authorization("ctl", &[("node-a".into(), "pa".into())]).unwrap();
+        assert!(!cfg.contains("_INBOX"));
+    }
+
+    #[test]
+    fn resolve_agent_refuses_without_identity_in_enforce_mode() {
+        let e = decide_node_creds(&enforce(), "node-a", None, None, false).unwrap_err();
+        assert!(matches!(e, AuthError::NodeIdentityRequired { .. }));
+        let msg = e.to_string();
+        assert!(msg.contains("ORION_NATS_PASSWORD"), "{msg}");
+        assert!(msg.contains("--legacy-shared-token"), "{msg}");
+        // A user without a password is not an identity either.
+        assert!(decide_node_creds(&enforce(), "node-a", some("node-a"), None, false).is_err());
+        // Scoped mode is enforcing too.
+        let scoped = enforce().with_scoped_tokens(some("s"), None);
+        assert!(decide_node_creds(&scoped, "node-a", None, None, false).is_err());
+    }
+
+    #[test]
+    fn resolve_agent_legacy_flag_allows_shared_token() {
+        let c = decide_node_creds(&enforce(), "node-a", None, None, true).unwrap();
+        assert_eq!(c, NatsCreds::SharedToken("cluster-secret".into()));
+        // A per-node identity wins even when legacy is set.
+        let c = decide_node_creds(&enforce(), "node-a", None, some("pw"), true).unwrap();
+        assert_eq!(
+            c,
+            NatsCreds::UserPassword {
+                user: "node-a".into(),
+                password: "pw".into()
+            }
+        );
+        assert!(!format!("{c:?}").contains("pw\""));
+    }
+
+    #[test]
+    fn resolve_disabled_mode_is_anonymous() {
+        let c = decide_node_creds(&AuthMode::Disabled, "node-a", None, None, false).unwrap();
+        assert_eq!(c, NatsCreds::Anonymous);
+        let c = decide_controller_creds(&AuthMode::Disabled, None, None, false).unwrap();
+        assert_eq!(c, NatsCreds::Anonymous);
+    }
+
+    #[test]
+    fn resolve_controller_refuses_shared_token_without_legacy() {
+        let e = decide_controller_creds(&enforce(), None, None, false).unwrap_err();
+        assert!(e.to_string().contains("--legacy-shared-token"));
+        // Password alone (no user) is not enough for the controller.
+        assert!(decide_controller_creds(&enforce(), None, some("pw"), false).is_err());
+        assert_eq!(
+            decide_controller_creds(&enforce(), None, None, true).unwrap(),
+            NatsCreds::SharedToken("cluster-secret".into())
+        );
+        assert_eq!(
+            decide_controller_creds(&enforce(), some("controller"), some("pw"), false).unwrap(),
+            NatsCreds::UserPassword {
+                user: "controller".into(),
+                password: "pw".into()
+            }
+        );
+    }
+
+    #[test]
+    fn node_identity_user_mismatch_still_rejected() {
+        let e =
+            decide_node_creds(&enforce(), "node-a", some("node-b"), some("pw"), true).unwrap_err();
+        assert!(matches!(e, AuthError::IdentityMismatch { .. }));
     }
 }

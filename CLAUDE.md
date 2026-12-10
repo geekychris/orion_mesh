@@ -29,14 +29,14 @@ Decisions are durable — when adding code, conform to these rather than re-liti
 ### Bus
 
 8. **Hybrid NATS namespace**: wide control plane + consolidated data plane.
-   - Data plane (consolidated): `orion.heartbeat` (slim), `orion.node.inventory` (full snapshot), `orion.capabilities`, `orion.service.register/unregister`, `orion.service.health`, `orion.task.events` (one stream with `TaskOutcome` variants), `orion.logs.{node_id}`, `orion.metrics.{node_id}`.
+   - Data plane (consolidated): `orion.heartbeat.{node_id}` (slim), `orion.node.inventory.{node_id}` (full snapshot), `orion.capabilities`, `orion.service.register/unregister`, `orion.service.health.{node_id}`, `orion.task.events.{node_id}` (one stream with `TaskOutcome` variants; ORION-7 appended the node id so NATS permissions can bind a node to its own subjects), `orion.logs.{node_id}`, `orion.metrics.{node_id}`.
    - Control plane (per-node): `orion.control.{node_id}.{run,stop,restart,drain}`.
    - `Topic::requires_jetstream()` marks `service.register/unregister`, `task.events`, and every `control.*` subject as durable. Heartbeat / inventory / capabilities / health / logs / metrics stay on core NATS.
 9. **`PROTOCOL_VERSION`** in the envelope. Bump only on incompatible wire-shape changes — adding a new topic or message type doesn't qualify.
 
 ### Auth and secrets
 
-10. **Shared cluster token** at `~/.config/orion/cluster.token` (or `ORION_CLUSTER_TOKEN` env, or `$ORION_TOKEN_FILE` override). NATS uses it as the connection token; controller HTTP requires `Authorization: Bearer <token>`. `/health` is intentionally outside the auth layer for liveness probes.
+10. **Shared cluster token** at `~/.config/orion/cluster.token` (or `ORION_CLUSTER_TOKEN` env, or `$ORION_TOKEN_FILE` override). NATS uses it as the connection token; controller HTTP requires `Authorization: Bearer <token>`. ORION-7: in enforce mode NATS uses per-node user/password (`ORION_NATS_PASSWORD`); the shared token is only used with the explicit `ORION_NATS_LEGACY_TOKEN=1` / `--legacy-shared-token` opt-in (see docs/auth-design.md). `/health` is intentionally outside the auth layer for liveness probes.
 11. **`ORION_AUTH_DISABLED=1`** (refused on non-loopback binds) turns off both NATS auth and HTTP middleware. For dev only — `orion-auth` logs a single WARN on startup. Never run this way in production.
 12. **`SecretResolver` trait** in `orion-runtime`. MVP impl is `PlaintextResolver` reading `~/.config/orion/secrets/<basename>` for `plaintext://<basename>` URIs. Path traversal blocked. SecureVault/age/1Password are future impls — drop them in without touching consumers.
 

@@ -49,6 +49,20 @@ struct Cli {
     #[arg(long, env = "ORION_CLUSTER_TOKEN", global = true)]
     token: Option<String>,
 
+    /// Submit-scope token (apply + dispatch, no native runtime). Used when no
+    /// admin `--token` is given.
+    #[arg(
+        long,
+        env = "ORION_SUBMIT_TOKEN",
+        global = true,
+        hide_env_values = true
+    )]
+    submit_token: Option<String>,
+
+    /// Read-scope token (GET-only). Used when no admin or submit token is given.
+    #[arg(long, env = "ORION_READ_TOKEN", global = true, hide_env_values = true)]
+    read_token: Option<String>,
+
     /// Output format for commands that return data.
     #[arg(long, short = 'o', global = true, value_enum, default_value_t = output::Format::Table)]
     output: output::Format,
@@ -95,6 +109,9 @@ enum Cmd {
     /// Generate Resource YAML (queue, service, task, schedule, processor) on stdout.
     #[command(name = "gen", subcommand)]
     Gen(cmd::generate::Sub),
+    /// Generate per-node NATS identities and the nats-server `authorization` block (ORION-7).
+    #[command(name = "nats-auth")]
+    NatsAuth(cmd::nats_auth::Args),
     /// Capability-aware service discovery — `orion find -r llm.min_vram_gb='{"gte":24}'`.
     Find(cmd::find::Args),
     /// Snapshot every resource to a file / restore from one. `orion snapshot create -o cluster.yaml`.
@@ -132,11 +149,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let token = cli.token.clone().or_else(|| {
-        // Mirror orion-auth: look at ~/.config/orion/cluster.token when no env / flag.
-        let p = dirs_token_path();
-        std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned())
-    });
+    let token = cli
+        .token
+        .clone()
+        .or_else(|| cli.submit_token.clone())
+        .or_else(|| cli.read_token.clone())
+        .or_else(|| {
+            // Mirror orion-auth: look at ~/.config/orion/cluster.token when no env / flag.
+            let p = dirs_token_path();
+            std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned())
+        });
     let ctx = Ctx {
         controller: cli.controller.trim_end_matches('/').to_owned(),
         nats_url: cli.nats_url,
@@ -161,6 +183,7 @@ async fn main() -> Result<()> {
         Cmd::Json(a) => cmd::json::run(&ctx, a).await,
         Cmd::Queue(s) => cmd::queue::run(&ctx, s).await,
         Cmd::Gen(s) => cmd::generate::run(&ctx, s).await,
+        Cmd::NatsAuth(a) => cmd::nats_auth::run(a),
         Cmd::Find(a) => cmd::find::run(&ctx, a).await,
         Cmd::Snapshot(s) => cmd::snapshot::run(&ctx, s).await,
         Cmd::Up(a) => cmd::up::run(&ctx, a).await,

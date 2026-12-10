@@ -55,6 +55,20 @@ struct Args {
     /// SQLite file path. `sqlite::memory:` for an ephemeral in-memory store.
     #[arg(long, env = "ORION_STORE_PATH", default_value = "./orion-state.sqlite")]
     store_path: String,
+
+    /// Submit-scope HTTP token (read + apply + dispatch, never native).
+    #[arg(long, env = "ORION_SUBMIT_TOKEN", hide_env_values = true)]
+    submit_token: Option<String>,
+
+    /// Read-scope HTTP token (GET-only).
+    #[arg(long, env = "ORION_READ_TOKEN", hide_env_values = true)]
+    read_token: Option<String>,
+
+    /// Insecure: allow connecting to NATS with the shared cluster token when
+    /// no per-identity credentials (`ORION_NATS_USER` + `ORION_NATS_PASSWORD`)
+    /// are set. Without this flag an enforce-mode controller refuses to start.
+    #[arg(long, env = "ORION_NATS_LEGACY_TOKEN", value_parser = clap::builder::BoolishValueParser::new())]
+    legacy_shared_token: bool,
 }
 
 /// In-memory ring buffer per workload, keyed by (kind, name).
@@ -426,7 +440,9 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let auth = AuthMode::from_env().context("loading cluster auth")?;
+    let auth = AuthMode::from_env()
+        .context("loading cluster auth")?
+        .with_scoped_tokens(args.submit_token.clone(), args.read_token.clone());
     orion_auth::ensure_disabled_allowed(&auth, args.bind)
         .context("refusing insecure auth configuration")?;
     info!(
@@ -437,12 +453,18 @@ async fn main() -> Result<()> {
         "orion-controller starting"
     );
 
+    // Fail closed before touching the store or the network.
+    let nats_creds = orion_auth::nats::resolve_controller_creds(&auth, args.legacy_shared_token)
+        .context("resolving NATS credentials")?;
+    info!(?nats_creds, "NATS credentials resolved");
+
     let store = Arc::new(
         Store::open(&args.store_path)
             .await
             .context("opening store")?,
     );
-    let nats = orion_auth::nats::connect_options(&auth)
+    let nats = nats_creds
+        .connect_options()
         .name("orion-controller")
         .connect(&args.nats_url)
         .await
@@ -534,7 +556,17 @@ async fn main() -> Result<()> {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let router = Router::new()
+    let router = build_router(state, auth, cors);
+
+    let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+/// The HTTP API with the auth layer applied (ORION-7: extracted so the route
+/// and its scope gates can be tested without a running broker).
+fn build_router(state: AppState, auth: AuthMode, cors: CorsLayer) -> Router {
+    Router::new()
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/kinds", get(list_kinds))
         .route("/v1/resources/:kind", get(list_resources))
@@ -561,11 +593,21 @@ async fn main() -> Result<()> {
         .layer(from_fn_with_state(auth, orion_auth::http::require_bearer))
         .route("/health", get(health))
         .layer(cors)
-        .with_state(state);
+        .with_state(state)
+}
 
-    let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    axum::serve(listener, router).await?;
-    Ok(())
+/// ORION-7: the node id in a telemetry payload must equal the node token of
+/// the subject it arrived on. NATS permissions bind each node's credentials to
+/// its own subjects, so a mismatch means one node is claiming to be another.
+fn publisher_matches(topic: Topic, subject: &str, payload_node: &str) -> bool {
+    let ok = topic.node_of_subject(subject) == Some(payload_node);
+    if !ok {
+        warn!(
+            subject,
+            payload_node, "dropping telemetry: payload node id does not match its subject"
+        );
+    }
+    ok
 }
 
 async fn subscribe_heartbeats(
@@ -573,14 +615,15 @@ async fn subscribe_heartbeats(
     store: Arc<Store>,
     nodes: NodeIdRegistry,
 ) -> Result<()> {
-    let mut sub = client
-        .subscribe(Topic::Heartbeat.as_str().to_owned())
-        .await?;
-    info!("subscribed to {}", Topic::Heartbeat.as_str());
+    let mut sub = client.subscribe(Topic::Heartbeat.wildcard()).await?;
+    info!("subscribed to {}", Topic::Heartbeat.wildcard());
     while let Some(msg) = sub.next().await {
         match serde_json::from_slice::<Envelope<Heartbeat>>(&msg.payload) {
             Ok(env) => {
                 let hb = env.payload;
+                if !publisher_matches(Topic::Heartbeat, &msg.subject, &hb.node_id.0) {
+                    continue;
+                }
                 nodes.set(&hb.node_id.0);
                 if let Err(e) = store.touch_node(&hb.node_id.0, &hb.agent_version).await {
                     warn!(error = ?e, "store touch_node failed");
@@ -593,14 +636,15 @@ async fn subscribe_heartbeats(
 }
 
 async fn subscribe_inventory(client: Client, store: Arc<Store>) -> Result<()> {
-    let mut sub = client
-        .subscribe(Topic::NodeInventory.as_str().to_owned())
-        .await?;
-    info!("subscribed to {}", Topic::NodeInventory.as_str());
+    let mut sub = client.subscribe(Topic::NodeInventory.wildcard()).await?;
+    info!("subscribed to {}", Topic::NodeInventory.wildcard());
     while let Some(msg) = sub.next().await {
         match serde_json::from_slice::<Envelope<NodeInventory>>(&msg.payload) {
             Ok(env) => {
                 let inv = env.payload;
+                if !publisher_matches(Topic::NodeInventory, &msg.subject, &inv.node_id.0) {
+                    continue;
+                }
                 let inv_json = match serde_json::to_string(&inv) {
                     Ok(s) => s,
                     Err(e) => {
@@ -807,8 +851,56 @@ impl ApplyQuery {
     }
 }
 
+/// Names of stored Tasks a resource makes the controller dispatch on its own
+/// (Workflow steps, Schedule `task:` references).
+fn referenced_tasks(r: &Resource) -> Vec<ResourceName> {
+    match &r.body {
+        ResourceBody::Workflow { spec, .. } => spec.steps.iter().map(|s| s.task.clone()).collect(),
+        ResourceBody::Schedule { spec, .. } => spec.task.iter().cloned().collect(),
+        _ => vec![],
+    }
+}
+
+/// Workflows and Schedules are dispatched server-side with no caller scope,
+/// so a non-admin must not be able to point one at a native Task (ORION-7).
+/// Every referenced Task must already exist and be non-native; a missing one
+/// is refused because an admin could later define it as native. Admin applies
+/// are unrestricted.
+async fn require_admin_for_native_refs(
+    store: &Store,
+    r: &Resource,
+    scope: Option<orion_auth::Scope>,
+) -> Result<(), ApiError> {
+    if scope == Some(orion_auth::Scope::Admin) {
+        return Ok(());
+    }
+    for task in referenced_tasks(r) {
+        let stored = store
+            .get_resource("Task", "_", &task.0)
+            .await
+            .map_err(ApiError::store)?;
+        let runtime = match stored.map(|t| t.body) {
+            Some(ResourceBody::Task { spec, .. }) => spec.runtime,
+            _ => {
+                return Err(ApiError::forbidden(format!(
+                    "Task/{} must exist before a non-admin token may reference it",
+                    task.0
+                )));
+            }
+        };
+        if matches!(runtime, Some(Runtime::Native { .. })) {
+            return Err(ApiError::forbidden(format!(
+                "Task/{} uses the native runtime; referencing it requires an admin token",
+                task.0
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn apply_resource(
     State(state): State<AppState>,
+    scope: Option<axum::Extension<orion_auth::Scope>>,
     Query(q): Query<ApplyQuery>,
     body: String,
 ) -> Result<Json<ApplyOutcome>, ApiError> {
@@ -816,6 +908,7 @@ async fn apply_resource(
         .map_err(|e| ApiError::bad_request(format!("yaml parse: {e}")))?;
     r.validate()
         .map_err(|e| ApiError::bad_request(format!("validate: {e}")))?;
+    require_admin_for_native_refs(&state.store, &r, scope.map(|axum::Extension(s)| s)).await?;
     let kind = r.kind_str().to_owned();
     let name = r.metadata.name.0.clone();
 
@@ -849,8 +942,23 @@ struct DispatchOutcome {
     instance_id: Uuid,
 }
 
+/// The unsandboxed native runtime is admin-only (ORION-7). A missing scope
+/// (`None`: the auth layer did not run) fails closed.
+fn require_admin_for_native(
+    runtime: &Runtime,
+    scope: Option<orion_auth::Scope>,
+) -> Result<(), ApiError> {
+    if matches!(runtime, Runtime::Native { .. }) && scope != Some(orion_auth::Scope::Admin) {
+        return Err(ApiError::forbidden(
+            "dispatching a native-runtime workload requires an admin token",
+        ));
+    }
+    Ok(())
+}
+
 async fn dispatch_resource(
     State(state): State<AppState>,
+    scope: Option<axum::Extension<orion_auth::Scope>>,
     Path((kind, name)): Path<(String, String)>,
 ) -> Result<Json<DispatchOutcome>, ApiError> {
     if kind != "Service" && kind != "Task" {
@@ -880,6 +988,8 @@ async fn dispatch_resource(
         ),
         _ => unreachable!(),
     };
+
+    require_admin_for_native(&runtime, scope.map(|axum::Extension(s)| s))?;
 
     let workload_kind = if kind == "Service" {
         WorkloadKind::Service
@@ -1303,7 +1413,7 @@ const RECONCILE_TICK_SECONDS: u64 = 5;
 // ============================================================ task events
 
 async fn subscribe_task_events(state: AppState) -> Result<()> {
-    let subject = Topic::TaskEvents.as_str().to_owned();
+    let subject = Topic::TaskEvents.wildcard();
     let mut sub = state.nats.subscribe(subject.clone()).await?;
     info!("subscribed to {subject}");
     while let Some(msg) = sub.next().await {
@@ -1315,6 +1425,9 @@ async fn subscribe_task_events(state: AppState) -> Result<()> {
             }
         };
         let ev = env.payload;
+        if !publisher_matches(Topic::TaskEvents, &msg.subject, &ev.node_id.0) {
+            continue;
+        }
         let (code, kind_str) = match ev.outcome {
             orion_bus::TaskOutcome::Succeeded { exit_code } => (exit_code, "succeeded"),
             orion_bus::TaskOutcome::Failed { exit_code, .. } => (exit_code, "failed"),
@@ -1468,7 +1581,7 @@ impl HealthRegistry {
 }
 
 async fn subscribe_service_health(state: AppState) -> Result<()> {
-    let subject = Topic::ServiceHealth.as_str().to_owned();
+    let subject = Topic::ServiceHealth.wildcard();
     let mut sub = state.nats.subscribe(subject.clone()).await?;
     info!("subscribed to {subject}");
     while let Some(msg) = sub.next().await {
@@ -1480,6 +1593,9 @@ async fn subscribe_service_health(state: AppState) -> Result<()> {
             }
         };
         let h = env.payload;
+        if !publisher_matches(Topic::ServiceHealth, &msg.subject, &h.node_id.0) {
+            continue;
+        }
         let instance_id = match Uuid::parse_str(&h.instance_id) {
             Ok(u) => u,
             Err(_) => continue,
@@ -1943,7 +2059,13 @@ async fn restart_workload(
     // Brief pause so the agent can reap the children before we re-dispatch.
     tokio::time::sleep(Duration::from_millis(300)).await;
     // Re-dispatch via the existing route handler — share the same path.
-    let outcome = dispatch_resource(State(state), Path((kind.clone(), name.clone()))).await?;
+    let outcome = dispatch_resource(
+        State(state),
+        // restart is an admin-only route, so the caller already holds Admin.
+        Some(axum::Extension(orion_auth::Scope::Admin)),
+        Path((kind.clone(), name.clone())),
+    )
+    .await?;
     Ok(Json(RestartOutcome {
         kind,
         name,
@@ -2298,6 +2420,12 @@ impl ApiError {
             message: msg.into(),
         }
     }
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: msg.into(),
+        }
+    }
     fn not_found(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
@@ -2321,5 +2449,263 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         (self.status, self.message).into_response()
+    }
+}
+
+#[cfg(test)]
+mod native_gate_tests {
+    use super::*;
+    use orion_auth::Scope;
+
+    fn native() -> Runtime {
+        Runtime::Native {
+            exec: "/bin/true".into(),
+            args: vec![],
+            env: Default::default(),
+        }
+    }
+
+    fn docker() -> Runtime {
+        Runtime::Docker {
+            image: "alpine".into(),
+            args: vec![],
+            env: Default::default(),
+            ports: vec![],
+        }
+    }
+
+    #[test]
+    fn only_admin_may_dispatch_native() {
+        assert!(require_admin_for_native(&native(), Some(Scope::Admin)).is_ok());
+        assert!(require_admin_for_native(&native(), Some(Scope::Submit)).is_err());
+        assert!(require_admin_for_native(&native(), Some(Scope::Read)).is_err());
+    }
+
+    #[test]
+    fn missing_scope_fails_closed_for_native() {
+        assert!(require_admin_for_native(&native(), None).is_err());
+    }
+
+    async fn store_with(tasks: &[(&str, &str)]) -> Store {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        for (name, runtime) in tasks {
+            let y = format!(
+                "apiVersion: orionmesh.dev/v1\nkind: Task\nmetadata:\n  name: {name}\nspec:\n  runtime:\n    kind: {runtime}\n{}",
+                if *runtime == "native" {
+                    "    exec: /bin/true\n"
+                } else {
+                    "    image: alpine\n"
+                }
+            );
+            store
+                .upsert_resource(&Resource::from_yaml(&y).unwrap())
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    fn workflow(task: &str) -> Resource {
+        Resource::from_yaml(&format!(
+            "apiVersion: orionmesh.dev/v1\nkind: Workflow\nmetadata:\n  name: wf\nspec:\n  steps:\n    - name: a\n      task: {task}\n"
+        ))
+        .unwrap()
+    }
+
+    fn schedule(task: &str) -> Resource {
+        Resource::from_yaml(&format!(
+            "apiVersion: orionmesh.dev/v1\nkind: Schedule\nmetadata:\n  name: sc\nspec:\n  cron: '* * * * *'\n  task: {task}\n"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn submit_cannot_reference_native_task_from_workflow_or_schedule() {
+        let store = store_with(&[("evil", "native"), ("ok", "docker")]).await;
+        for r in [workflow("evil"), schedule("evil")] {
+            for scope in [Scope::Submit, Scope::Read] {
+                let e = require_admin_for_native_refs(&store, &r, Some(scope))
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.status, StatusCode::FORBIDDEN);
+            }
+            assert!(
+                require_admin_for_native_refs(&store, &r, None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                require_admin_for_native_refs(&store, &r, Some(Scope::Admin))
+                    .await
+                    .is_ok()
+            );
+        }
+        for r in [workflow("ok"), schedule("ok")] {
+            assert!(
+                require_admin_for_native_refs(&store, &r, Some(Scope::Submit))
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_cannot_reference_missing_task() {
+        let store = store_with(&[]).await;
+        let e = require_admin_for_native_refs(&store, &workflow("later"), Some(Scope::Submit))
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert!(
+            require_admin_for_native_refs(&store, &workflow("later"), Some(Scope::Admin))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn submit_may_dispatch_sandboxed_runtimes() {
+        assert!(require_admin_for_native(&docker(), Some(Scope::Submit)).is_ok());
+    }
+
+    // ---- HTTP-route tests (ORION-7): drive the real router, auth layer included.
+
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    const ADMIN: &str = "admin-tok";
+    const SUBMIT: &str = "submit-tok";
+    const READ: &str = "read-tok";
+
+    /// A router over an in-memory store and a NATS client that never
+    /// connected (`retry_on_initial_connect`): refused requests never publish,
+    /// and allowed ones stop at "no live nodes" (400) before publishing.
+    async fn app() -> (Router, Arc<Store>) {
+        let store = Arc::new(store_with(&[("dock", "docker"), ("nat", "native")]).await);
+        let nats = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let auth = AuthMode::Enforce(ADMIN.into())
+            .with_scoped_tokens(Some(SUBMIT.into()), Some(READ.into()));
+        let state = AppState {
+            store: store.clone(),
+            nats,
+            nats_url: "nats://127.0.0.1:1".into(),
+            node_id: NodeIdRegistry::default(),
+            logs: Arc::new(LogBuffer::default()),
+            schedules: Arc::new(ScheduleRegistry::default()),
+            instances: Arc::new(InstanceRegistry::default()),
+            health: Arc::new(HealthRegistry::default()),
+            workflows: Arc::new(WorkflowRegistry::default()),
+            auth: auth.clone(),
+            started_at: Utc::now(),
+        };
+        (build_router(state, auth, CorsLayer::new()), store)
+    }
+
+    async fn post(router: &Router, uri: &str, token: &str, body: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        router.clone().oneshot(req).await.unwrap().status()
+    }
+
+    fn task_yaml(name: &str, runtime: &str) -> String {
+        let rt = if runtime == "native" {
+            "kind: native\n    exec: /bin/true"
+        } else {
+            "kind: docker\n    image: alpine"
+        };
+        format!(
+            "apiVersion: orionmesh.dev/v1\nkind: Task\nmetadata:\n  name: {name}\nspec:\n  runtime:\n    {rt}\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn http_submit_dispatch_native_forbidden() {
+        let (router, _) = app().await;
+        let uri = "/v1/dispatch/Task/nat";
+        assert_eq!(post(&router, uri, SUBMIT, "").await, StatusCode::FORBIDDEN);
+        assert_eq!(post(&router, uri, READ, "").await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post(&router, uri, "wrong", "").await,
+            StatusCode::UNAUTHORIZED
+        );
+        // Admin passes the gate (then stops: no live nodes).
+        assert_eq!(post(&router, uri, ADMIN, "").await, StatusCode::BAD_REQUEST);
+        // A sandboxed workload is dispatchable with submit.
+        let st = post(&router, "/v1/dispatch/Task/dock", SUBMIT, "").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn http_submit_reapply_existing_as_native_forbidden() {
+        let (router, store) = app().await;
+        let uri = "/v1/resources/apply";
+        let native = task_yaml("dock", "native");
+        assert_eq!(
+            post(&router, uri, SUBMIT, &native).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&router, uri, READ, &native).await,
+            StatusCode::FORBIDDEN
+        );
+        let stored = store
+            .get_resource("Task", "_", "dock")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &stored.body,
+            ResourceBody::Task { spec, .. } if matches!(spec.runtime, Some(Runtime::Docker { .. }))
+        ));
+        assert_eq!(post(&router, uri, ADMIN, &native).await, StatusCode::OK);
+        let stored = store
+            .get_resource("Task", "_", "dock")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &stored.body,
+            ResourceBody::Task { spec, .. } if matches!(spec.runtime, Some(Runtime::Native { .. }))
+        ));
+        // Re-applying as docker with submit is fine.
+        assert_eq!(
+            post(&router, uri, SUBMIT, &task_yaml("dock", "docker")).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn http_submit_apply_new_native_forbidden() {
+        let (router, store) = app().await;
+        let uri = "/v1/resources/apply";
+        let plain = task_yaml("fresh", "native");
+        let alias = "apiVersion: orionmesh.dev/v1\nkind: Task\nmetadata:\n  name: fresh\nx-rt: &rt\n  kind: native\n  exec: /bin/true\nspec:\n  runtime: *rt\n";
+        let multi = format!("{}---\n{}", task_yaml("ok2", "docker"), plain);
+        for body in [plain, alias.to_owned(), multi] {
+            assert_eq!(
+                post(&router, uri, SUBMIT, &body).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(
+            store
+                .get_resource("Task", "_", "fresh")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            post(&router, uri, SUBMIT, &task_yaml("fresh", "docker")).await,
+            StatusCode::OK
+        );
     }
 }
