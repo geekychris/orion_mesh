@@ -287,7 +287,7 @@ RUST_LOG=orion_agent=debug,async_nats=info ORION_AUTH_DISABLED=1 \
 If the agent says connected but the controller doesn't see it, the
 heartbeat subject is mismatched (e.g. controller and agent on different
 broker URLs) — `orion diag jetstream` will show no recent activity on
-`orion.heartbeat`.
+`orion.heartbeat.<node>`.
 
 ## Common gotchas
 

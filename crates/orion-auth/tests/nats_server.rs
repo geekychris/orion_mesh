@@ -1,7 +1,14 @@
 //! ORION-7: enforce per-node NATS permissions against a real `nats-server`.
 //!
-//! Skips (loudly, on stderr) when `nats-server` is not on PATH; set
-//! `ORION_REQUIRE_NATS_SERVER=1` to turn the skip into a failure (CI).
+//! These tests are `#[ignore]`d so a plain `cargo test` reports them as
+//! ignored rather than silently "ok" when no broker is installed. Run them
+//! with `nats-server` on PATH:
+//!
+//! ```text
+//! cargo test --locked -p orion-auth --test nats_server -- --ignored
+//! ```
+//!
+//! A missing `nats-server` fails an explicitly requested run.
 #![cfg(feature = "nats")]
 
 use async_nats::ConnectOptions;
@@ -25,12 +32,7 @@ fn start(conf_body: &str) -> Option<(Server, String, tempfile::TempDir)> {
         .stderr(Stdio::null())
         .status();
     if probe.is_err() {
-        assert!(
-            std::env::var_os("ORION_REQUIRE_NATS_SERVER").is_none(),
-            "nats-server required but not found on PATH"
-        );
-        eprintln!("SKIPPED: nats-server not on PATH; per-node permissions NOT verified");
-        return None;
+        panic!("nats-server not found on PATH; install it to run these tests");
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .ok()?
@@ -64,6 +66,7 @@ async fn connect(url: &str, user: &str, pw: &str) -> async_nats::Client {
 }
 
 #[tokio::test]
+#[ignore = "needs nats-server on PATH; see module docs"]
 async fn node_cannot_publish_telemetry_as_another_node() {
     let conf = render_nats_authorization(
         "ctl-secret",
@@ -104,6 +107,7 @@ async fn node_cannot_publish_telemetry_as_another_node() {
 }
 
 #[tokio::test]
+#[ignore = "needs nats-server on PATH; see module docs"]
 async fn wrong_password_and_shared_token_are_rejected() {
     let conf =
         render_nats_authorization("ctl-secret", &[("node-a".into(), "a-secret".into())]).unwrap();

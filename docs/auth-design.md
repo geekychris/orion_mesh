@@ -22,7 +22,14 @@
   and multi-doc expanded, fail-closed on unparseable bodies mentioning
   "native"). `POST /v1/dispatch/...` of a stored native workload also needs an
   admin token (the middleware passes the granted `Scope` to the controller).
+  `Workflow` steps and `Schedule` `task:` references are dispatched by the
+  controller itself, so applying one with a non-admin token also requires every
+  referenced Task to already exist and be non-native (403 otherwise).
   There is no separate `native` scope; admin is the only way.
+- **Accepted defaults (needs human sign-off):** the agent still defaults to the
+  shared cluster token and keeps the native adapter on; harden with
+  `--require-node-identity` / `--disable-native`. Flipping these defaults would
+  break existing deployments.
 - **Per-node NATS identity.** One NATS user per node (`user` = node id, own
   secret) with subject permissions: publish only its own
   `orion.{heartbeat,node.inventory,task.events,service.health,logs,metrics}.<id>`
@@ -39,7 +46,7 @@
   builds async-nats without `nkeys` (RUSTSEC-2026-0620). Same model; NKeys can
   replace it once the advisory is fixed.
 - **Settings:** controller `--submit-token` / `--read-token`
-  (`ORION_SUBMIT_TOKEN` / `ORION_READ_TOKEN`); CLI accepts the same flags.
+  (`ORION_SUBMIT_TOKEN` / `ORION_READ_TOKEN`); the `orion` CLI accepts the same flags.
 - **Defence in depth (agent):** `--require-node-identity`
   (`ORION_REQUIRE_NODE_IDENTITY`) refuses the shared-token fallback;
   `--disable-native` (`ORION_DISABLE_NATIVE`) removes the native adapter so the

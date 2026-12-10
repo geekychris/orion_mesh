@@ -833,8 +833,56 @@ impl ApplyQuery {
     }
 }
 
+/// Names of stored Tasks a resource makes the controller dispatch on its own
+/// (Workflow steps, Schedule `task:` references).
+fn referenced_tasks(r: &Resource) -> Vec<ResourceName> {
+    match &r.body {
+        ResourceBody::Workflow { spec, .. } => spec.steps.iter().map(|s| s.task.clone()).collect(),
+        ResourceBody::Schedule { spec, .. } => spec.task.iter().cloned().collect(),
+        _ => vec![],
+    }
+}
+
+/// Workflows and Schedules are dispatched server-side with no caller scope,
+/// so a non-admin must not be able to point one at a native Task (ORION-7).
+/// Every referenced Task must already exist and be non-native; a missing one
+/// is refused because an admin could later define it as native. Admin applies
+/// are unrestricted.
+async fn require_admin_for_native_refs(
+    store: &Store,
+    r: &Resource,
+    scope: Option<orion_auth::Scope>,
+) -> Result<(), ApiError> {
+    if scope == Some(orion_auth::Scope::Admin) {
+        return Ok(());
+    }
+    for task in referenced_tasks(r) {
+        let stored = store
+            .get_resource("Task", "_", &task.0)
+            .await
+            .map_err(ApiError::store)?;
+        let runtime = match stored.map(|t| t.body) {
+            Some(ResourceBody::Task { spec, .. }) => spec.runtime,
+            _ => {
+                return Err(ApiError::forbidden(format!(
+                    "Task/{} must exist before a non-admin token may reference it",
+                    task.0
+                )));
+            }
+        };
+        if matches!(runtime, Some(Runtime::Native { .. })) {
+            return Err(ApiError::forbidden(format!(
+                "Task/{} uses the native runtime; referencing it requires an admin token",
+                task.0
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn apply_resource(
     State(state): State<AppState>,
+    scope: Option<axum::Extension<orion_auth::Scope>>,
     Query(q): Query<ApplyQuery>,
     body: String,
 ) -> Result<Json<ApplyOutcome>, ApiError> {
@@ -842,6 +890,7 @@ async fn apply_resource(
         .map_err(|e| ApiError::bad_request(format!("yaml parse: {e}")))?;
     r.validate()
         .map_err(|e| ApiError::bad_request(format!("validate: {e}")))?;
+    require_admin_for_native_refs(&state.store, &r, scope.map(|axum::Extension(s)| s)).await?;
     let kind = r.kind_str().to_owned();
     let name = r.metadata.name.0.clone();
 
@@ -2417,6 +2466,83 @@ mod native_gate_tests {
     #[test]
     fn missing_scope_fails_closed_for_native() {
         assert!(require_admin_for_native(&native(), None).is_err());
+    }
+
+    async fn store_with(tasks: &[(&str, &str)]) -> Store {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        for (name, runtime) in tasks {
+            let y = format!(
+                "apiVersion: orionmesh.dev/v1\nkind: Task\nmetadata:\n  name: {name}\nspec:\n  runtime:\n    kind: {runtime}\n{}",
+                if *runtime == "native" {
+                    "    exec: /bin/true\n"
+                } else {
+                    "    image: alpine\n"
+                }
+            );
+            store
+                .upsert_resource(&Resource::from_yaml(&y).unwrap())
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    fn workflow(task: &str) -> Resource {
+        Resource::from_yaml(&format!(
+            "apiVersion: orionmesh.dev/v1\nkind: Workflow\nmetadata:\n  name: wf\nspec:\n  steps:\n    - name: a\n      task: {task}\n"
+        ))
+        .unwrap()
+    }
+
+    fn schedule(task: &str) -> Resource {
+        Resource::from_yaml(&format!(
+            "apiVersion: orionmesh.dev/v1\nkind: Schedule\nmetadata:\n  name: sc\nspec:\n  cron: '* * * * *'\n  task: {task}\n"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn submit_cannot_reference_native_task_from_workflow_or_schedule() {
+        let store = store_with(&[("evil", "native"), ("ok", "docker")]).await;
+        for r in [workflow("evil"), schedule("evil")] {
+            for scope in [Scope::Submit, Scope::Read] {
+                let e = require_admin_for_native_refs(&store, &r, Some(scope))
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.status, StatusCode::FORBIDDEN);
+            }
+            assert!(
+                require_admin_for_native_refs(&store, &r, None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                require_admin_for_native_refs(&store, &r, Some(Scope::Admin))
+                    .await
+                    .is_ok()
+            );
+        }
+        for r in [workflow("ok"), schedule("ok")] {
+            assert!(
+                require_admin_for_native_refs(&store, &r, Some(Scope::Submit))
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_cannot_reference_missing_task() {
+        let store = store_with(&[]).await;
+        let e = require_admin_for_native_refs(&store, &workflow("later"), Some(Scope::Submit))
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert!(
+            require_admin_for_native_refs(&store, &workflow("later"), Some(Scope::Admin))
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
