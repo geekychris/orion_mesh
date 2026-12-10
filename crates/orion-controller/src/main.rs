@@ -55,6 +55,14 @@ struct Args {
     /// SQLite file path. `sqlite::memory:` for an ephemeral in-memory store.
     #[arg(long, env = "ORION_STORE_PATH", default_value = "./orion-state.sqlite")]
     store_path: String,
+
+    /// Submit-scope HTTP token (read + apply + dispatch, never native).
+    #[arg(long, env = "ORION_SUBMIT_TOKEN", hide_env_values = true)]
+    submit_token: Option<String>,
+
+    /// Read-scope HTTP token (GET-only).
+    #[arg(long, env = "ORION_READ_TOKEN", hide_env_values = true)]
+    read_token: Option<String>,
 }
 
 /// In-memory ring buffer per workload, keyed by (kind, name).
@@ -426,7 +434,9 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let auth = AuthMode::from_env().context("loading cluster auth")?;
+    let auth = AuthMode::from_env()
+        .context("loading cluster auth")?
+        .with_scoped_tokens(args.submit_token.clone(), args.read_token.clone());
     orion_auth::ensure_disabled_allowed(&auth, args.bind)
         .context("refusing insecure auth configuration")?;
     info!(
@@ -851,6 +861,7 @@ struct DispatchOutcome {
 
 async fn dispatch_resource(
     State(state): State<AppState>,
+    scope: Option<axum::Extension<orion_auth::Scope>>,
     Path((kind, name)): Path<(String, String)>,
 ) -> Result<Json<DispatchOutcome>, ApiError> {
     if kind != "Service" && kind != "Task" {
@@ -880,6 +891,16 @@ async fn dispatch_resource(
         ),
         _ => unreachable!(),
     };
+
+    // The unsandboxed native runtime is admin-only (ORION-7). A missing scope
+    // extension means the auth layer did not run: fail closed.
+    if matches!(runtime, Runtime::Native { .. })
+        && !matches!(scope, Some(axum::Extension(orion_auth::Scope::Admin)))
+    {
+        return Err(ApiError::forbidden(
+            "dispatching a native-runtime workload requires an admin token",
+        ));
+    }
 
     let workload_kind = if kind == "Service" {
         WorkloadKind::Service
@@ -1943,7 +1964,13 @@ async fn restart_workload(
     // Brief pause so the agent can reap the children before we re-dispatch.
     tokio::time::sleep(Duration::from_millis(300)).await;
     // Re-dispatch via the existing route handler — share the same path.
-    let outcome = dispatch_resource(State(state), Path((kind.clone(), name.clone()))).await?;
+    let outcome = dispatch_resource(
+        State(state),
+        // restart is an admin-only route, so the caller already holds Admin.
+        Some(axum::Extension(orion_auth::Scope::Admin)),
+        Path((kind.clone(), name.clone())),
+    )
+    .await?;
     Ok(Json(RestartOutcome {
         kind,
         name,
@@ -2295,6 +2322,12 @@ impl ApiError {
     fn bad_request(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             message: msg.into(),
         }
     }

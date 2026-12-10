@@ -49,6 +49,20 @@ struct Cli {
     #[arg(long, env = "ORION_CLUSTER_TOKEN", global = true)]
     token: Option<String>,
 
+    /// Submit-scope token (apply + dispatch, no native runtime). Used when no
+    /// admin `--token` is given.
+    #[arg(
+        long,
+        env = "ORION_SUBMIT_TOKEN",
+        global = true,
+        hide_env_values = true
+    )]
+    submit_token: Option<String>,
+
+    /// Read-scope token (GET-only). Used when no admin or submit token is given.
+    #[arg(long, env = "ORION_READ_TOKEN", global = true, hide_env_values = true)]
+    read_token: Option<String>,
+
     /// Output format for commands that return data.
     #[arg(long, short = 'o', global = true, value_enum, default_value_t = output::Format::Table)]
     output: output::Format,
@@ -132,11 +146,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let token = cli.token.clone().or_else(|| {
-        // Mirror orion-auth: look at ~/.config/orion/cluster.token when no env / flag.
-        let p = dirs_token_path();
-        std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned())
-    });
+    let token = cli
+        .token
+        .clone()
+        .or_else(|| cli.submit_token.clone())
+        .or_else(|| cli.read_token.clone())
+        .or_else(|| {
+            // Mirror orion-auth: look at ~/.config/orion/cluster.token when no env / flag.
+            let p = dirs_token_path();
+            std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned())
+        });
     let ctx = Ctx {
         controller: cli.controller.trim_end_matches('/').to_owned(),
         nats_url: cli.nats_url,

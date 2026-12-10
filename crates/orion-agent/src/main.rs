@@ -111,7 +111,23 @@ async fn main() -> Result<()> {
     let registry = Arc::new(reg);
     let instances = Arc::new(InstanceRegistry::default());
 
-    let nats = orion_auth::nats::connect_options(&auth)
+    // Per-node NATS identity (ORION-7) when ORION_NATS_PASSWORD is set; the
+    // user is always this node's id. Otherwise the legacy shared token.
+    let nats_opts = match orion_auth::nats::NodeIdentity::from_env(&node_id.0)
+        .context("loading per-node NATS identity")?
+    {
+        Some(id) => {
+            info!(node_id = %id.node_id(), "using per-node NATS identity");
+            id.connect_options()
+        }
+        None => {
+            tracing::warn!(
+                "no ORION_NATS_PASSWORD: using the shared cluster token on NATS; any holder can impersonate any node"
+            );
+            orion_auth::nats::connect_options(&auth)
+        }
+    };
+    let nats = nats_opts
         .name("orion-agent")
         .connect(&args.nats_url)
         .await

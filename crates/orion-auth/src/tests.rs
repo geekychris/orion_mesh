@@ -344,3 +344,119 @@ mod middleware {
         assert_eq!(body, "pong");
     }
 }
+
+// ---- ORION-7
+
+#[test]
+fn disabled_auth_refused_on_ipv6_unspecified() {
+    let addr: std::net::SocketAddr = "[::]:7878".parse().unwrap();
+    assert!(matches!(
+        ensure_disabled_allowed(&AuthMode::Disabled, addr),
+        Err(AuthError::DisabledNonLoopback(_))
+    ));
+    let lo: std::net::SocketAddr = "[::1]:7878".parse().unwrap();
+    assert!(ensure_disabled_allowed(&AuthMode::Disabled, lo).is_ok());
+}
+
+#[test]
+fn admin_wins_when_one_token_string_is_set_for_two_scopes() {
+    let m = AuthMode::Scoped {
+        admin: "same".into(),
+        submit: Some("same".into()),
+        read: Some("same".into()),
+    };
+    assert_eq!(m.scope_of("same"), Some(Scope::Admin));
+    let m = AuthMode::Scoped {
+        admin: "adm".into(),
+        submit: Some("dup".into()),
+        read: Some("dup".into()),
+    };
+    assert_eq!(m.scope_of("dup"), Some(Scope::Submit));
+}
+
+#[test]
+fn native_runtime_detection() {
+    assert!(yaml_uses_native_runtime(
+        b"spec:\n  runtime:\n    kind: native\n    exec: x\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"spec:\n  runtime:\n    type: Native\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"spec: {runtime: {kind: \"native\"}}"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"a: 1\n---\nspec:\n  runtime: {kind: native}\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"x: &r {kind: native}\nspec:\n  runtime: *r\n"
+    ));
+    assert!(yaml_uses_native_runtime(
+        b"steps:\n- runtime: {kind: native}\n"
+    ));
+    assert!(yaml_uses_native_runtime(b"runtime: [unclosed native"));
+    assert!(!yaml_uses_native_runtime(
+        b"spec:\n  runtime:\n    kind: docker\n    image: x\n"
+    ));
+    assert!(!yaml_uses_native_runtime(
+        b"kind: Task\nmetadata: {name: a}\n"
+    ));
+}
+
+#[cfg(feature = "nats")]
+mod node_identity {
+    use super::*;
+    use crate::nats::*;
+
+    #[test]
+    fn node_permissions_are_limited_to_own_subjects() {
+        let a = node_permissions("node-a").unwrap();
+        assert!(a.subscribe.contains(&"orion.control.node-a.>".to_string()));
+        assert!(!a.subscribe.iter().any(|s| s.contains("node-b")));
+        assert!(a.publish.contains(&"orion.logs.node-a".to_string()));
+        // No wildcard grant on control subjects: a node cannot command peers.
+        assert!(!a.publish.iter().any(|s| s.starts_with("orion.control")));
+        assert!(!a.publish.iter().any(|s| s == "orion.>"));
+        assert_ne!(a, node_permissions("node-b").unwrap());
+    }
+
+    #[test]
+    fn wildcard_node_ids_are_rejected() {
+        for bad in ["", "*", ">", "a.b", "a b", "orion.>", "a*"] {
+            assert!(node_permissions(bad).is_err(), "{bad:?}");
+            assert!(NodeIdentity::new(bad, "pw").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn node_cannot_use_another_nodes_identity() {
+        let env = EnvScope::new(&[ENV_NATS_USER, ENV_NATS_PASSWORD]);
+        env.set(ENV_NATS_PASSWORD, "pw");
+        env.set(ENV_NATS_USER, "node-b");
+        assert!(matches!(
+            NodeIdentity::from_env("node-a"),
+            Err(AuthError::IdentityMismatch { .. })
+        ));
+        env.set(ENV_NATS_USER, "node-a");
+        let id = NodeIdentity::from_env("node-a").unwrap().unwrap();
+        assert_eq!(id.node_id(), "node-a");
+        assert!(!format!("{id:?}").contains("pw"));
+    }
+
+    #[test]
+    fn rendered_config_gives_each_node_its_own_user() {
+        let cfg = render_nats_authorization(
+            "ctl",
+            &[("a".into(), "pa".into()), ("b".into(), "pb".into())],
+        )
+        .unwrap();
+        assert!(cfg.contains("user: \"a\", password: \"pa\""));
+        assert!(cfg.contains("subscribe: [\"orion.control.a.>\""));
+        assert!(cfg.contains("subscribe: [\"orion.control.b.>\""));
+        assert!(
+            render_nats_authorization("ctl", &[("a".into(), "x".into()), ("a".into(), "y".into())])
+                .is_err()
+        );
+        assert!(render_nats_authorization("ctl", &[("controller".into(), "x".into())]).is_err());
+    }
+}
