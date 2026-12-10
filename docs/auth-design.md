@@ -26,10 +26,14 @@
   controller itself, so applying one with a non-admin token also requires every
   referenced Task to already exist and be non-native (403 otherwise).
   There is no separate `native` scope; admin is the only way.
-- **Accepted defaults (needs human sign-off):** the agent still defaults to the
-  shared cluster token and keeps the native adapter on; harden with
-  `--require-node-identity` / `--disable-native`. Flipping these defaults would
-  break existing deployments.
+- **Fail closed by default (NATS).** In enforce mode an agent refuses to
+  start without a per-node identity (`ORION_NATS_PASSWORD`), and the controller
+  refuses to start without `ORION_NATS_USER` + `ORION_NATS_PASSWORD`. The only
+  way back to the shared cluster token is the explicit, insecure opt-in
+  `--legacy-shared-token` / `ORION_NATS_LEGACY_TOKEN=1` (both components; it
+  logs a warning). With `ORION_AUTH_DISABLED=1` (loopback-only dev) NATS stays
+  anonymous. `orion up --auth` sets the legacy flag for its children because
+  its local nats-server has no authorization block.
 - **Per-node NATS identity.** One NATS user per node (`user` = node id, own
   secret) with subject permissions: publish only its own
   `orion.{heartbeat,node.inventory,task.events,service.health,logs,metrics}.<id>`
@@ -47,40 +51,49 @@
   replace it once the advisory is fixed.
 - **Settings:** controller `--submit-token` / `--read-token`
   (`ORION_SUBMIT_TOKEN` / `ORION_READ_TOKEN`); the `orion` CLI accepts the same flags.
-- **Defence in depth (agent):** `--require-node-identity`
-  (`ORION_REQUIRE_NODE_IDENTITY`) refuses the shared-token fallback;
-  `--disable-native` (`ORION_DISABLE_NATIVE`) removes the native adapter so the
-  node refuses native work. Neither is the default (migration compatibility).
+- **Defence in depth (agent):** `--disable-native` (`ORION_DISABLE_NATIVE`)
+  removes the native adapter so the node refuses native work. Not the default.
+- **No request/reply.** `_INBOX.>` is not granted to any node or to the
+  controller (nothing in-tree uses request/reply, and an inbox grant would let
+  a node read or spoof others' replies). Add it per identity only if needed.
 - **Tests:** `crates/orion-auth/tests/nats_server.rs` runs real nats-server
-  permission checks; it skips loudly when `nats-server` is not on PATH
-  (`ORION_REQUIRE_NATS_SERVER=1` makes the skip a failure).
-- **Limitation:** the legacy shared-token mode (no `ORION_NATS_PASSWORD`)
-  remains the default and has no per-node binding. Logs/metrics payloads are
-  not cross-checked against the subject.
-- **Deviation to accept:** no separate `native` scope (admin only), and
-  user/password instead of NKeys/JWT. A person should explicitly accept these.
+  permission checks; the tests are `#[ignore]`d and need `nats-server` on PATH
+  (`cargo test -p orion-auth -- --ignored`); a missing broker fails them.
+- **Limitation:** logs/metrics payloads are not cross-checked against the
+  subject; sidecar/webhook/bridge/CLI NATS clients have no per-node identity.
+- **Decisions (reviewed 2026-12-10):** user/password per node instead of
+  NKeys/JWT is accepted for now, because async-nats's `nkeys` feature is held
+  back by RUSTSEC-2026-0620; switching to NKeys once the advisory is fixed is a
+  follow-up (below). Native stays admin-only: there is no separate `native`
+  scope.
 
 ### Migration
+
+Enforce-mode controllers and agents now refuse to start without per-node
+credentials. Upgrade controller and agents together (telemetry subjects
+changed; old agents are not heard by a new controller, and there is no rollback
+window).
 
 1. Run `orion nats-auth --node <id> ... --out-dir DIR`, then `include
    "nats-authorization.conf"` in nats-server.conf in place of
    `authorization { token }` (secrets may be replaced by bcrypt hashes; the
-   `*.secret` files hold the plaintext). Upgrade controller and agents together:
-   the telemetry subjects changed, so old agents are not heard by a new
-   controller.
-2. Set `ORION_NATS_PASSWORD` on each agent; `ORION_NATS_USER=controller` +
-   `ORION_NATS_PASSWORD` on the controller. Other components keep working only
-   if given their own user.
+   `*.secret` files hold the plaintext).
+2. Set `ORION_NATS_PASSWORD` on each agent (user = its node id); set
+   `ORION_NATS_USER=controller` + `ORION_NATS_PASSWORD` on the controller.
+   Other NATS clients keep working only if given their own user.
 3. Optionally set `ORION_SUBMIT_TOKEN` / `ORION_READ_TOKEN`. Anyone applying
    native workloads must now use the admin token.
+4. Stop-gap only: keep the old broker config and set
+   `ORION_NATS_LEGACY_TOKEN=1` (or `--legacy-shared-token`) on the controller
+   and every agent. This keeps the shared-token impersonation hole open.
+   `--require-node-identity` / `ORION_REQUIRE_NODE_IDENTITY` no longer exist;
+   fail-closed is the default.
 
 ## Follow-ups (not done)
 
-1. **NKeys/JWT** (see ORION-7 above for what shipped). Original note: Replace the shared NATS token with NKeys/JWT per
+1. **NKeys/JWT** (switch from the per-node user/password shipped in ORION-7 once RUSTSEC-2026-0620 is fixed and async-nats's `nkeys` feature can be enabled). Original note: Replace the shared NATS token with NKeys/JWT per
    node (operator → account → user), so a compromised node can be revoked and
-   agents can be limited to their own subjects. Agents currently still share
-   the cluster token on NATS, which is how any node can be told to run native
-   (unsandboxed) processes (`orion-runtime/src/native.rs`).
+   agents can be limited to their own subjects. 
 2. **mTLS between nodes** (NATS TLS + client certs, and TLS on the controller
    API) so tokens are not sent in clear text across hosts.
 3. **Secret storage.** `orion-runtime/src/secrets.rs` stores secrets as

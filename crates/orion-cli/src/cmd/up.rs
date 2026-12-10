@@ -109,6 +109,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> Result<()> {
     ctrl.arg("--bind").arg(&args.controller_bind);
     if !args.auth {
         ctrl.env("ORION_AUTH_DISABLED", "1");
+    } else {
+        // The local nats-server has no per-node authorization block.
+        ctrl.env("ORION_NATS_LEGACY_TOKEN", "1");
     }
     ctrl.env(
         "ORION_STORE_PATH",
@@ -146,6 +149,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> Result<()> {
         a.arg("--heartbeat-interval").arg("2");
         if !args.auth {
             a.env("ORION_AUTH_DISABLED", "1");
+        } else {
+            a.env("ORION_NATS_LEGACY_TOKEN", "1");
         }
         if let Some(url) = &args.agent_nats_url {
             a.env("NATS_URL", url);

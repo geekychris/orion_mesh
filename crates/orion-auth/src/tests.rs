@@ -425,8 +425,8 @@ mod node_identity {
         let a = node_permissions("node-a").unwrap();
         let b = node_permissions("node-b").unwrap();
         // Every telemetry subject a node may publish is suffixed with its own
-        // id, so no subject granted to A is granted to B (except _INBOX).
-        for s in a.publish.iter().filter(|s| !s.starts_with("_INBOX")) {
+        // id, so no subject granted to A is granted to B.
+        for s in a.publish.iter() {
             assert!(s.ends_with(".node-a"), "{s} is not bound to node-a");
             assert!(!b.publish.contains(s), "{s} shared with node-b");
             assert!(!s.contains('*') && !s.contains('>'), "{s} is a wildcard");
@@ -482,5 +482,89 @@ mod node_identity {
                 .is_err()
         );
         assert!(render_nats_authorization("ctl", &[("controller".into(), "x".into())]).is_err());
+    }
+
+    fn enforce() -> AuthMode {
+        AuthMode::Enforce("cluster-secret".into())
+    }
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+
+    #[test]
+    fn node_and_controller_permissions_have_no_inbox() {
+        let n = node_permissions("node-a").unwrap();
+        let c = controller_permissions();
+        for p in [&n, &c] {
+            assert!(!p.publish.iter().any(|s| s.contains("_INBOX")));
+            assert!(!p.subscribe.iter().any(|s| s.contains("_INBOX")));
+        }
+        let cfg = render_nats_authorization("ctl", &[("node-a".into(), "pa".into())]).unwrap();
+        assert!(!cfg.contains("_INBOX"));
+    }
+
+    #[test]
+    fn resolve_agent_refuses_without_identity_in_enforce_mode() {
+        let e = decide_node_creds(&enforce(), "node-a", None, None, false).unwrap_err();
+        assert!(matches!(e, AuthError::NodeIdentityRequired { .. }));
+        let msg = e.to_string();
+        assert!(msg.contains("ORION_NATS_PASSWORD"), "{msg}");
+        assert!(msg.contains("--legacy-shared-token"), "{msg}");
+        // A user without a password is not an identity either.
+        assert!(decide_node_creds(&enforce(), "node-a", some("node-a"), None, false).is_err());
+        // Scoped mode is enforcing too.
+        let scoped = enforce().with_scoped_tokens(some("s"), None);
+        assert!(decide_node_creds(&scoped, "node-a", None, None, false).is_err());
+    }
+
+    #[test]
+    fn resolve_agent_legacy_flag_allows_shared_token() {
+        let c = decide_node_creds(&enforce(), "node-a", None, None, true).unwrap();
+        assert_eq!(c, NatsCreds::SharedToken("cluster-secret".into()));
+        // A per-node identity wins even when legacy is set.
+        let c = decide_node_creds(&enforce(), "node-a", None, some("pw"), true).unwrap();
+        assert_eq!(
+            c,
+            NatsCreds::UserPassword {
+                user: "node-a".into(),
+                password: "pw".into()
+            }
+        );
+        assert!(!format!("{c:?}").contains("pw\""));
+    }
+
+    #[test]
+    fn resolve_disabled_mode_is_anonymous() {
+        let c = decide_node_creds(&AuthMode::Disabled, "node-a", None, None, false).unwrap();
+        assert_eq!(c, NatsCreds::Anonymous);
+        let c = decide_controller_creds(&AuthMode::Disabled, None, None, false).unwrap();
+        assert_eq!(c, NatsCreds::Anonymous);
+    }
+
+    #[test]
+    fn resolve_controller_refuses_shared_token_without_legacy() {
+        let e = decide_controller_creds(&enforce(), None, None, false).unwrap_err();
+        assert!(e.to_string().contains("--legacy-shared-token"));
+        // Password alone (no user) is not enough for the controller.
+        assert!(decide_controller_creds(&enforce(), None, some("pw"), false).is_err());
+        assert_eq!(
+            decide_controller_creds(&enforce(), None, None, true).unwrap(),
+            NatsCreds::SharedToken("cluster-secret".into())
+        );
+        assert_eq!(
+            decide_controller_creds(&enforce(), some("controller"), some("pw"), false).unwrap(),
+            NatsCreds::UserPassword {
+                user: "controller".into(),
+                password: "pw".into()
+            }
+        );
+    }
+
+    #[test]
+    fn node_identity_user_mismatch_still_rejected() {
+        let e =
+            decide_node_creds(&enforce(), "node-a", some("node-b"), some("pw"), true).unwrap_err();
+        assert!(matches!(e, AuthError::IdentityMismatch { .. }));
     }
 }

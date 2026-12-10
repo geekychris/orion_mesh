@@ -29,6 +29,8 @@ pub const ENV_SUBMIT_TOKEN: &str = "ORION_SUBMIT_TOKEN";
 pub const ENV_READ_TOKEN: &str = "ORION_READ_TOKEN";
 pub const ENV_NATS_USER: &str = "ORION_NATS_USER";
 pub const ENV_NATS_PASSWORD: &str = "ORION_NATS_PASSWORD";
+/// Explicit opt-in to the legacy shared cluster token on NATS (ORION-7).
+pub const ENV_NATS_LEGACY_TOKEN: &str = "ORION_NATS_LEGACY_TOKEN";
 
 /// Privilege level of an HTTP credential. Ordered: `Read < Submit < Admin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -132,6 +134,10 @@ pub enum AuthError {
     BadNodeId(String),
     #[error("{ENV_NATS_USER}={configured:?} does not match this node's id {node:?}")]
     IdentityMismatch { configured: String, node: String },
+    #[error(
+        "no per-node NATS identity: set {ENV_NATS_PASSWORD} (see `orion nats-auth`){hint}, or opt in to the insecure shared cluster token with --legacy-shared-token / {ENV_NATS_LEGACY_TOKEN}=1"
+    )]
+    NodeIdentityRequired { hint: &'static str },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -384,7 +390,8 @@ pub mod http {
 
 #[cfg(feature = "nats")]
 pub mod nats {
-    //! NATS auth. Shared-token mode (legacy) or per-node identity (ORION-7).
+    //! NATS auth: per-node identity (ORION-7); the shared token only with an
+    //! explicit legacy opt-in.
     //!
     //! Per-node identity uses one NATS *user* per node (`user = node id`, its
     //! own secret) with subject permissions limiting it to its own control /
@@ -395,24 +402,127 @@ pub mod nats {
     //! secret in `nats-server.conf` can be a bcrypt hash.
     use super::{AuthError, AuthMode};
 
-    pub use super::{ENV_NATS_PASSWORD, ENV_NATS_USER};
+    pub use super::{ENV_NATS_LEGACY_TOKEN, ENV_NATS_PASSWORD, ENV_NATS_USER};
 
-    /// Build the standard NATS connect options for an OrionMesh component.
-    /// When [`AuthMode::Enforce`], the cluster token is passed as the connection token.
-    /// If `ORION_NATS_USER` and `ORION_NATS_PASSWORD` are both set, that
-    /// identity is used instead (the controller's own NATS user).
-    pub fn connect_options(mode: &AuthMode) -> async_nats::ConnectOptions {
-        if let (Some(u), Some(p)) = (
+    /// Which credentials a component will present to NATS.
+    #[derive(Clone, PartialEq, Eq)]
+    pub enum NatsCreds {
+        /// No credentials (only reachable when HTTP auth is disabled: dev).
+        Anonymous,
+        /// The shared cluster token (explicit legacy opt-in only).
+        SharedToken(String),
+        /// A per-identity user and password.
+        UserPassword { user: String, password: String },
+    }
+
+    impl std::fmt::Debug for NatsCreds {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                NatsCreds::Anonymous => f.write_str("Anonymous"),
+                NatsCreds::SharedToken(_) => f.write_str("SharedToken(..)"),
+                NatsCreds::UserPassword { user, .. } => f
+                    .debug_struct("UserPassword")
+                    .field("user", user)
+                    .finish_non_exhaustive(),
+            }
+        }
+    }
+
+    impl NatsCreds {
+        pub fn connect_options(&self) -> async_nats::ConnectOptions {
+            match self {
+                NatsCreds::Anonymous => async_nats::ConnectOptions::new(),
+                NatsCreds::SharedToken(t) => async_nats::ConnectOptions::new().token(t.clone()),
+                NatsCreds::UserPassword { user, password } => {
+                    async_nats::ConnectOptions::with_user_and_password(
+                        user.clone(),
+                        password.clone(),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Shared fallback decision: no per-identity credentials were given.
+    fn fallback(mode: &AuthMode, legacy: bool, hint: &'static str) -> Result<NatsCreds, AuthError> {
+        match mode.token() {
+            // Auth disabled (loopback-only dev): there is no shared token.
+            None => Ok(NatsCreds::Anonymous),
+            Some(t) if legacy => {
+                tracing::warn!(
+                    "{ENV_NATS_LEGACY_TOKEN}: using the shared cluster token on NATS; any holder can impersonate any node"
+                );
+                Ok(NatsCreds::SharedToken(t.to_owned()))
+            }
+            Some(_) => Err(AuthError::NodeIdentityRequired { hint }),
+        }
+    }
+
+    /// Decide an agent's NATS credentials. A per-node password always wins
+    /// (the user is the node id; a differing `user` is rejected). Without one,
+    /// enforce mode fails closed unless `legacy` is set.
+    pub fn decide_node_creds(
+        mode: &AuthMode,
+        node_id: &str,
+        user: Option<String>,
+        password: Option<String>,
+        legacy: bool,
+    ) -> Result<NatsCreds, AuthError> {
+        let Some(pw) = password else {
+            return fallback(mode, legacy, "");
+        };
+        if let Some(user) = user
+            && user != node_id
+        {
+            return Err(AuthError::IdentityMismatch {
+                configured: user,
+                node: node_id.to_owned(),
+            });
+        }
+        let id = NodeIdentity::new(node_id, &pw)?;
+        Ok(NatsCreds::UserPassword {
+            user: id.node_id,
+            password: id.password,
+        })
+    }
+
+    /// Decide the controller's NATS credentials: `ORION_NATS_USER` +
+    /// `ORION_NATS_PASSWORD` when both are set, otherwise as for agents.
+    pub fn decide_controller_creds(
+        mode: &AuthMode,
+        user: Option<String>,
+        password: Option<String>,
+        legacy: bool,
+    ) -> Result<NatsCreds, AuthError> {
+        match (user, password) {
+            (Some(user), Some(password)) => Ok(NatsCreds::UserPassword { user, password }),
+            _ => fallback(mode, legacy, " and ORION_NATS_USER=controller"),
+        }
+    }
+
+    /// [`decide_node_creds`] reading `ORION_NATS_USER` / `ORION_NATS_PASSWORD`.
+    pub fn resolve_node_creds(
+        mode: &AuthMode,
+        node_id: &str,
+        legacy: bool,
+    ) -> Result<NatsCreds, AuthError> {
+        decide_node_creds(
+            mode,
+            node_id,
             super::env_token(ENV_NATS_USER),
             super::env_token(ENV_NATS_PASSWORD),
-        ) {
-            return async_nats::ConnectOptions::with_user_and_password(u, p);
-        }
-        let opts = async_nats::ConnectOptions::new();
-        match mode.token() {
-            Some(t) => opts.token(t.to_owned()),
-            None => opts,
-        }
+            legacy,
+        )
+    }
+
+    /// [`decide_controller_creds`] reading the environment.
+    pub fn resolve_controller_creds(mode: &AuthMode, legacy: bool) -> Result<NatsCreds, AuthError> {
+        decide_controller_creds(
+            mode,
+            super::env_token(ENV_NATS_USER),
+            super::env_token(ENV_NATS_PASSWORD),
+            legacy,
+        )
     }
 
     /// A node's own NATS credentials.
@@ -506,10 +616,9 @@ pub mod nats {
                 format!("orion.service.health.{node_id}"),
                 format!("orion.logs.{node_id}"),
                 format!("orion.metrics.{node_id}"),
-                "_INBOX.>".to_owned(),
             ]
             .into(),
-            subscribe: vec![format!("orion.control.{node_id}.>"), "_INBOX.>".into()],
+            subscribe: vec![format!("orion.control.{node_id}.>")],
         })
     }
 
@@ -517,8 +626,8 @@ pub mod nats {
     /// `orion.>` subjects.
     pub fn controller_permissions() -> Permissions {
         Permissions {
-            publish: vec!["orion.>".into(), "_INBOX.>".into()],
-            subscribe: vec!["orion.>".into(), "_INBOX.>".into()],
+            publish: vec!["orion.>".into()],
+            subscribe: vec!["orion.>".into()],
         }
     }
 

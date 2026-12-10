@@ -47,10 +47,11 @@ struct Args {
     #[arg(long, default_value_t = 6)]
     inventory_every_n_heartbeats: u32,
 
-    /// Refuse to start without a per-node NATS identity (`ORION_NATS_PASSWORD`)
-    /// instead of falling back to the shared cluster token (ORION-7).
-    #[arg(long, env = "ORION_REQUIRE_NODE_IDENTITY")]
-    require_node_identity: bool,
+    /// Insecure: allow connecting to NATS with the shared cluster token when
+    /// no per-node identity (`ORION_NATS_PASSWORD`) is set. Without this flag
+    /// an agent in enforce mode refuses to start (ORION-7).
+    #[arg(long, env = "ORION_NATS_LEGACY_TOKEN", value_parser = clap::builder::BoolishValueParser::new())]
+    legacy_shared_token: bool,
 
     /// Do not offer the unsandboxed `native` runtime on this node (ORION-7).
     /// Defence in depth: the node refuses native work even if told to run it.
@@ -125,27 +126,13 @@ async fn main() -> Result<()> {
     let registry = Arc::new(reg);
     let instances = Arc::new(InstanceRegistry::default());
 
-    // Per-node NATS identity (ORION-7) when ORION_NATS_PASSWORD is set; the
-    // user is always this node's id. Otherwise the legacy shared token.
-    let nats_opts = match orion_auth::nats::NodeIdentity::from_env(&node_id.0)
-        .context("loading per-node NATS identity")?
-    {
-        Some(id) => {
-            info!(node_id = %id.node_id(), "using per-node NATS identity");
-            id.connect_options()
-        }
-        None if args.require_node_identity => {
-            anyhow::bail!(
-                "--require-node-identity is set but ORION_NATS_PASSWORD is not: refusing the shared cluster token"
-            );
-        }
-        None => {
-            tracing::warn!(
-                "no ORION_NATS_PASSWORD: using the shared cluster token on NATS; any holder can impersonate any node"
-            );
-            orion_auth::nats::connect_options(&auth)
-        }
-    };
+    // Per-node NATS identity (ORION-7). Fails closed: without
+    // ORION_NATS_PASSWORD the agent refuses to start in enforce mode unless
+    // --legacy-shared-token is given. Resolved before anything connects.
+    let creds = orion_auth::nats::resolve_node_creds(&auth, &node_id.0, args.legacy_shared_token)
+        .context("resolving NATS credentials")?;
+    info!(?creds, "NATS credentials resolved");
+    let nats_opts = creds.connect_options();
     let nats = nats_opts
         .name("orion-agent")
         .connect(&args.nats_url)

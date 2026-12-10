@@ -36,7 +36,7 @@ Decisions are durable — when adding code, conform to these rather than re-liti
 
 ### Auth and secrets
 
-10. **Shared cluster token** at `~/.config/orion/cluster.token` (or `ORION_CLUSTER_TOKEN` env, or `$ORION_TOKEN_FILE` override). NATS uses it as the connection token; controller HTTP requires `Authorization: Bearer <token>`. `/health` is intentionally outside the auth layer for liveness probes.
+10. **Shared cluster token** at `~/.config/orion/cluster.token` (or `ORION_CLUSTER_TOKEN` env, or `$ORION_TOKEN_FILE` override). NATS uses it as the connection token; controller HTTP requires `Authorization: Bearer <token>`. ORION-7: in enforce mode NATS uses per-node user/password (`ORION_NATS_PASSWORD`); the shared token is only used with the explicit `ORION_NATS_LEGACY_TOKEN=1` / `--legacy-shared-token` opt-in (see docs/auth-design.md). `/health` is intentionally outside the auth layer for liveness probes.
 11. **`ORION_AUTH_DISABLED=1`** (refused on non-loopback binds) turns off both NATS auth and HTTP middleware. For dev only — `orion-auth` logs a single WARN on startup. Never run this way in production.
 12. **`SecretResolver` trait** in `orion-runtime`. MVP impl is `PlaintextResolver` reading `~/.config/orion/secrets/<basename>` for `plaintext://<basename>` URIs. Path traversal blocked. SecureVault/age/1Password are future impls — drop them in without touching consumers.
 

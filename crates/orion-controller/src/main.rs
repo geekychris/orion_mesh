@@ -63,6 +63,12 @@ struct Args {
     /// Read-scope HTTP token (GET-only).
     #[arg(long, env = "ORION_READ_TOKEN", hide_env_values = true)]
     read_token: Option<String>,
+
+    /// Insecure: allow connecting to NATS with the shared cluster token when
+    /// no per-identity credentials (`ORION_NATS_USER` + `ORION_NATS_PASSWORD`)
+    /// are set. Without this flag an enforce-mode controller refuses to start.
+    #[arg(long, env = "ORION_NATS_LEGACY_TOKEN", value_parser = clap::builder::BoolishValueParser::new())]
+    legacy_shared_token: bool,
 }
 
 /// In-memory ring buffer per workload, keyed by (kind, name).
@@ -447,12 +453,18 @@ async fn main() -> Result<()> {
         "orion-controller starting"
     );
 
+    // Fail closed before touching the store or the network.
+    let nats_creds = orion_auth::nats::resolve_controller_creds(&auth, args.legacy_shared_token)
+        .context("resolving NATS credentials")?;
+    info!(?nats_creds, "NATS credentials resolved");
+
     let store = Arc::new(
         Store::open(&args.store_path)
             .await
             .context("opening store")?,
     );
-    let nats = orion_auth::nats::connect_options(&auth)
+    let nats = nats_creds
+        .connect_options()
         .name("orion-controller")
         .connect(&args.nats_url)
         .await
@@ -544,7 +556,17 @@ async fn main() -> Result<()> {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let router = Router::new()
+    let router = build_router(state, auth, cors);
+
+    let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+/// The HTTP API with the auth layer applied (ORION-7: extracted so the route
+/// and its scope gates can be tested without a running broker).
+fn build_router(state: AppState, auth: AuthMode, cors: CorsLayer) -> Router {
+    Router::new()
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/kinds", get(list_kinds))
         .route("/v1/resources/:kind", get(list_resources))
@@ -571,11 +593,7 @@ async fn main() -> Result<()> {
         .layer(from_fn_with_state(auth, orion_auth::http::require_bearer))
         .route("/health", get(health))
         .layer(cors)
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    axum::serve(listener, router).await?;
-    Ok(())
+        .with_state(state)
 }
 
 /// ORION-7: the node id in a telemetry payload must equal the node token of
@@ -2548,5 +2566,146 @@ mod native_gate_tests {
     #[test]
     fn submit_may_dispatch_sandboxed_runtimes() {
         assert!(require_admin_for_native(&docker(), Some(Scope::Submit)).is_ok());
+    }
+
+    // ---- HTTP-route tests (ORION-7): drive the real router, auth layer included.
+
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    const ADMIN: &str = "admin-tok";
+    const SUBMIT: &str = "submit-tok";
+    const READ: &str = "read-tok";
+
+    /// A router over an in-memory store and a NATS client that never
+    /// connected (`retry_on_initial_connect`): refused requests never publish,
+    /// and allowed ones stop at "no live nodes" (400) before publishing.
+    async fn app() -> (Router, Arc<Store>) {
+        let store = Arc::new(store_with(&[("dock", "docker"), ("nat", "native")]).await);
+        let nats = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let auth = AuthMode::Enforce(ADMIN.into())
+            .with_scoped_tokens(Some(SUBMIT.into()), Some(READ.into()));
+        let state = AppState {
+            store: store.clone(),
+            nats,
+            nats_url: "nats://127.0.0.1:1".into(),
+            node_id: NodeIdRegistry::default(),
+            logs: Arc::new(LogBuffer::default()),
+            schedules: Arc::new(ScheduleRegistry::default()),
+            instances: Arc::new(InstanceRegistry::default()),
+            health: Arc::new(HealthRegistry::default()),
+            workflows: Arc::new(WorkflowRegistry::default()),
+            auth: auth.clone(),
+            started_at: Utc::now(),
+        };
+        (build_router(state, auth, CorsLayer::new()), store)
+    }
+
+    async fn post(router: &Router, uri: &str, token: &str, body: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        router.clone().oneshot(req).await.unwrap().status()
+    }
+
+    fn task_yaml(name: &str, runtime: &str) -> String {
+        let rt = if runtime == "native" {
+            "kind: native\n    exec: /bin/true"
+        } else {
+            "kind: docker\n    image: alpine"
+        };
+        format!(
+            "apiVersion: orionmesh.dev/v1\nkind: Task\nmetadata:\n  name: {name}\nspec:\n  runtime:\n    {rt}\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn http_submit_dispatch_native_forbidden() {
+        let (router, _) = app().await;
+        let uri = "/v1/dispatch/Task/nat";
+        assert_eq!(post(&router, uri, SUBMIT, "").await, StatusCode::FORBIDDEN);
+        assert_eq!(post(&router, uri, READ, "").await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post(&router, uri, "wrong", "").await,
+            StatusCode::UNAUTHORIZED
+        );
+        // Admin passes the gate (then stops: no live nodes).
+        assert_eq!(post(&router, uri, ADMIN, "").await, StatusCode::BAD_REQUEST);
+        // A sandboxed workload is dispatchable with submit.
+        let st = post(&router, "/v1/dispatch/Task/dock", SUBMIT, "").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn http_submit_reapply_existing_as_native_forbidden() {
+        let (router, store) = app().await;
+        let uri = "/v1/resources/apply";
+        let native = task_yaml("dock", "native");
+        assert_eq!(
+            post(&router, uri, SUBMIT, &native).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&router, uri, READ, &native).await,
+            StatusCode::FORBIDDEN
+        );
+        let stored = store
+            .get_resource("Task", "_", "dock")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &stored.body,
+            ResourceBody::Task { spec, .. } if matches!(spec.runtime, Some(Runtime::Docker { .. }))
+        ));
+        assert_eq!(post(&router, uri, ADMIN, &native).await, StatusCode::OK);
+        let stored = store
+            .get_resource("Task", "_", "dock")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &stored.body,
+            ResourceBody::Task { spec, .. } if matches!(spec.runtime, Some(Runtime::Native { .. }))
+        ));
+        // Re-applying as docker with submit is fine.
+        assert_eq!(
+            post(&router, uri, SUBMIT, &task_yaml("dock", "docker")).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn http_submit_apply_new_native_forbidden() {
+        let (router, store) = app().await;
+        let uri = "/v1/resources/apply";
+        let plain = task_yaml("fresh", "native");
+        let alias = "apiVersion: orionmesh.dev/v1\nkind: Task\nmetadata:\n  name: fresh\nx-rt: &rt\n  kind: native\n  exec: /bin/true\nspec:\n  runtime: *rt\n";
+        let multi = format!("{}---\n{}", task_yaml("ok2", "docker"), plain);
+        for body in [plain, alias.to_owned(), multi] {
+            assert_eq!(
+                post(&router, uri, SUBMIT, &body).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(
+            store
+                .get_resource("Task", "_", "fresh")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            post(&router, uri, SUBMIT, &task_yaml("fresh", "docker")).await,
+            StatusCode::OK
+        );
     }
 }
