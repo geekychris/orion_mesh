@@ -33,7 +33,8 @@
   `--legacy-shared-token` / `ORION_NATS_LEGACY_TOKEN=1` (both components; it
   logs a warning). With `ORION_AUTH_DISABLED=1` (loopback-only dev) NATS stays
   anonymous. `orion up --auth` sets the legacy flag for its children because
-  its local nats-server has no authorization block.
+  its local nats-server has no authorization block; that mode is **dev-only**
+  and must not be used for a real multi-node deployment.
 - **Per-node NATS identity.** One NATS user per node (`user` = node id, own
   secret) with subject permissions: publish only its own
   `orion.{heartbeat,node.inventory,task.events,service.health,logs,metrics}.<id>`

@@ -131,7 +131,7 @@ async fn main() -> Result<()> {
     // --legacy-shared-token is given. Resolved before anything connects.
     let creds = orion_auth::nats::resolve_node_creds(&auth, &node_id.0, args.legacy_shared_token)
         .context("resolving NATS credentials")?;
-    info!(?creds, "NATS credentials resolved");
+    info!(mode = creds.mode_name(), "NATS credentials resolved");
     let nats_opts = creds.connect_options();
     let nats = nats_opts
         .name("orion-agent")

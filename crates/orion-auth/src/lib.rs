@@ -429,6 +429,15 @@ pub mod nats {
     }
 
     impl NatsCreds {
+        /// Short, secret-free name of the credential mode (for logging).
+        pub fn mode_name(&self) -> &'static str {
+            match self {
+                NatsCreds::Anonymous => "anonymous",
+                NatsCreds::SharedToken(_) => "legacy-shared-token",
+                NatsCreds::UserPassword { .. } => "per-node-user-password",
+            }
+        }
+
         pub fn connect_options(&self) -> async_nats::ConnectOptions {
             match self {
                 NatsCreds::Anonymous => async_nats::ConnectOptions::new(),

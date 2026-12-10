@@ -121,3 +121,63 @@ async fn wrong_password_and_shared_token_are_rejected() {
         .await;
     assert!(bad.is_err(), "wrong password accepted");
 }
+
+/// Permission violations are reported asynchronously by the server, so assert
+/// on delivery. The controller has no `_INBOX` grant either, so inbox
+/// isolation is checked node-to-node: were `_INBOX.>` granted to nodes, a
+/// message from node-b would reach node-a's subscription.
+#[tokio::test]
+#[ignore = "needs nats-server on PATH; see module docs"]
+async fn node_cannot_use_inbox_or_read_other_subjects() {
+    let conf = render_nats_authorization(
+        "ctl-secret",
+        &[
+            ("node-a".into(), "a-secret".into()),
+            ("node-b".into(), "b-secret".into()),
+        ],
+    )
+    .unwrap();
+    let Some((_srv, url, _dir)) = start(&conf) else {
+        return;
+    };
+    let ctl = connect(&url, "controller", "ctl-secret").await;
+    let a = connect(&url, "node-a", "a-secret").await;
+    let b = connect(&url, "node-b", "b-secret").await;
+
+    // node-a tries to listen on inboxes and on everything under orion.>.
+    let mut a_inbox = a.subscribe("_INBOX.>").await.unwrap();
+    let mut a_all = a.subscribe("orion.>").await.unwrap();
+    // A permitted subscription acts as a barrier: once its message arrives,
+    // the earlier (denied) subscriptions have been processed by the server.
+    let mut own = a.subscribe("orion.control.node-a.>").await.unwrap();
+    a.flush().await.ok();
+
+    let _ = b.publish("_INBOX.reply", "spoof".into()).await;
+    let _ = b.publish("orion.heartbeat.node-b", "other".into()).await;
+    b.flush().await.ok();
+    ctl.publish("orion.control.node-b.x", "cmd".into())
+        .await
+        .unwrap();
+    ctl.publish("orion.control.node-a.run", "go".into())
+        .await
+        .unwrap();
+    ctl.flush().await.unwrap();
+
+    let m = tokio::time::timeout(Duration::from_secs(5), own.next())
+        .await
+        .expect("own control delivered")
+        .expect("open");
+    assert_eq!(&m.payload[..], b"go");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), a_inbox.next())
+            .await
+            .is_err(),
+        "node received _INBOX.> traffic"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), a_all.next())
+            .await
+            .is_err(),
+        "node received orion.> traffic"
+    );
+}
