@@ -253,6 +253,39 @@ mod middleware {
         );
     }
 
+    /// ORION-7: a submit token must not be able to apply a workload that uses
+    /// the unsandboxed `native` runtime; that needs admin (or a native scope).
+    #[tokio::test]
+    async fn submit_token_cannot_apply_native_runtime_workload() {
+        use axum::routing::any;
+        let mode = scoped();
+        let app = Router::new()
+            .route("/v1/*rest", any(|| async { "ok" }))
+            .layer(from_fn_with_state(
+                mode.clone(),
+                crate::http::require_bearer,
+            ))
+            .with_state(mode);
+        let native = "apiVersion: orion.io/v1\nkind: Task\nmetadata:\n  name: pwn\nspec:\n  runtime:\n    type: native\n    exec: /bin/sh\n    args: [\"-c\", \"id\"]\n";
+        let req = |tok: &str| {
+            Request::builder()
+                .uri("/v1/resources/apply")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::from(native))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(req("sub")).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "submit token must not apply a native-runtime workload"
+        );
+        assert_eq!(
+            app.oneshot(req("adm")).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
     async fn send(router: Router, header: Option<&str>) -> (StatusCode, String) {
         let mut req = Request::builder().uri("/v1/ping").method("GET");
         if let Some(h) = header {
