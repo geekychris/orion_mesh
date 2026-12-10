@@ -46,6 +46,16 @@ struct Args {
     /// controller restart (the inventory snapshot isn't durable on NATS Core).
     #[arg(long, default_value_t = 6)]
     inventory_every_n_heartbeats: u32,
+
+    /// Refuse to start without a per-node NATS identity (`ORION_NATS_PASSWORD`)
+    /// instead of falling back to the shared cluster token (ORION-7).
+    #[arg(long, env = "ORION_REQUIRE_NODE_IDENTITY")]
+    require_node_identity: bool,
+
+    /// Do not offer the unsandboxed `native` runtime on this node (ORION-7).
+    /// Defence in depth: the node refuses native work even if told to run it.
+    #[arg(long, env = "ORION_DISABLE_NATIVE")]
+    disable_native: bool,
 }
 
 /// Per-instance metadata tracked by the agent. Populated when the agent
@@ -100,7 +110,11 @@ async fn main() -> Result<()> {
     info!(node_id = %node_id, nats_url = %args.nats_url, disabled = auth.is_disabled(), "orion-agent starting");
 
     let mut reg = RuntimeRegistry::new();
-    reg.register(Arc::new(NativeAdapter::new()));
+    if args.disable_native {
+        info!("native runtime disabled on this node");
+    } else {
+        reg.register(Arc::new(NativeAdapter::new()));
+    }
     let docker = Arc::new(DockerAdapter::new());
     if docker.available().await {
         reg.register(docker);
@@ -119,6 +133,11 @@ async fn main() -> Result<()> {
         Some(id) => {
             info!(node_id = %id.node_id(), "using per-node NATS identity");
             id.connect_options()
+        }
+        None if args.require_node_identity => {
+            anyhow::bail!(
+                "--require-node-identity is set but ORION_NATS_PASSWORD is not: refusing the shared cluster token"
+            );
         }
         None => {
             tracing::warn!(
@@ -143,7 +162,7 @@ async fn main() -> Result<()> {
         let node_id = node_id.clone();
         let instances = instances.clone();
         tokio::spawn(async move {
-            let subject = Topic::TaskEvents.as_str().to_owned();
+            let subject = Topic::TaskEvents.for_node(&node_id.0);
             while let Some(notice) = exit_rx.recv().await {
                 let meta = match instances.get(&notice.instance_id) {
                     Some(m) => m,
@@ -284,7 +303,7 @@ async fn main() -> Result<()> {
                 let env = Envelope::new(Some(node_id.clone()), hb);
                 match serde_json::to_vec(&env) {
                     Ok(bytes) => {
-                        if let Err(e) = nats.publish(Topic::Heartbeat.as_str().to_owned(), bytes.into()).await {
+                        if let Err(e) = nats.publish(Topic::Heartbeat.for_node(&node_id.0), bytes.into()).await {
                             warn!(error = ?e, "heartbeat publish failed");
                         }
                     }
@@ -312,7 +331,7 @@ async fn publish_inventory(
     match serde_json::to_vec(&env) {
         Ok(bytes) => {
             if let Err(e) = nats
-                .publish(Topic::NodeInventory.as_str().to_owned(), bytes.into())
+                .publish(Topic::NodeInventory.for_node(&node_id.0), bytes.into())
                 .await
             {
                 warn!(error = ?e, "inventory publish failed");
@@ -702,7 +721,7 @@ async fn probe_loop(
             ..
         } => (*interval_seconds as u64, *failure_threshold),
     };
-    let subject = Topic::ServiceHealth.as_str().to_owned();
+    let subject = Topic::ServiceHealth.for_node(&node_id.0);
     let mut ticker = tokio::time::interval(Duration::from_secs(interval.max(1)));
     let mut consecutive_failures: u32 = 0;
     // Give the workload a beat to start listening before the first probe.

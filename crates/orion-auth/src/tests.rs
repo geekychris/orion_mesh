@@ -421,6 +421,30 @@ mod node_identity {
     }
 
     #[test]
+    fn node_cannot_publish_as_another_node() {
+        let a = node_permissions("node-a").unwrap();
+        let b = node_permissions("node-b").unwrap();
+        // Every telemetry subject a node may publish is suffixed with its own
+        // id, so no subject granted to A is granted to B (except _INBOX).
+        for s in a.publish.iter().filter(|s| !s.starts_with("_INBOX")) {
+            assert!(s.ends_with(".node-a"), "{s} is not bound to node-a");
+            assert!(!b.publish.contains(s), "{s} shared with node-b");
+            assert!(!s.contains('*') && !s.contains('>'), "{s} is a wildcard");
+        }
+        for t in [
+            "heartbeat",
+            "node.inventory",
+            "task.events",
+            "service.health",
+        ] {
+            assert!(a.publish.contains(&format!("orion.{t}.node-a")));
+            assert!(!a.publish.contains(&format!("orion.{t}.node-b")));
+            // The old shared subjects are no longer writable by a node.
+            assert!(!a.publish.contains(&format!("orion.{t}")));
+        }
+    }
+
+    #[test]
     fn wildcard_node_ids_are_rejected() {
         for bad in ["", "*", ">", "a.b", "a b", "orion.>", "a*"] {
             assert!(node_permissions(bad).is_err(), "{bad:?}");

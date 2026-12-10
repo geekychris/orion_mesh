@@ -11,9 +11,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Topic {
     // ---------- data plane (consolidated) ----------
-    /// `orion.heartbeat` — every agent every N seconds. Core.
+    /// `orion.heartbeat.{node_id}` — every agent every N seconds. Core.
     Heartbeat,
-    /// `orion.node.inventory` — full hardware/runtime snapshot on connect + on change. Core.
+    /// `orion.node.inventory.{node_id}` — full hardware/runtime snapshot on connect + on change. Core.
     NodeInventory,
     /// `orion.capabilities` — capability advertisements. Core.
     Capabilities,
@@ -21,9 +21,9 @@ pub enum Topic {
     ServiceRegister,
     /// `orion.service.unregister` — service goes away cleanly. JetStream.
     ServiceUnregister,
-    /// `orion.service.health` — periodic health updates per service instance. Core.
+    /// `orion.service.health.{node_id}` — periodic health updates per service instance. Core.
     ServiceHealth,
-    /// `orion.task.events` — task lifecycle (TaskOutcome variants in payload). JetStream.
+    /// `orion.task.events.{node_id}` — task lifecycle (TaskOutcome variants in payload). JetStream.
     TaskEvents,
     /// `orion.logs.{node_id}` — line-delimited log forwarding. Core.
     Logs,
@@ -70,8 +70,32 @@ impl Topic {
             Topic::ControlStop => format!("orion.control.{node_id}.stop"),
             Topic::ControlRestart => format!("orion.control.{node_id}.restart"),
             Topic::ControlDrain => format!("orion.control.{node_id}.drain"),
+            // ORION-7: node-originated telemetry carries the publisher's node
+            // id as the last subject token so NATS permissions can bind a node
+            // to its own subjects (`orion.heartbeat.<node_id>`).
+            Topic::Heartbeat | Topic::NodeInventory | Topic::TaskEvents | Topic::ServiceHealth => {
+                format!("{}.{node_id}", self.as_str())
+            }
             _ => self.as_str().to_owned(),
         }
+    }
+
+    /// Wildcard the controller subscribes to for a node-originated topic
+    /// (`orion.heartbeat.>`); other topics return [`Topic::as_str`].
+    pub fn wildcard(&self) -> String {
+        match self {
+            Topic::Heartbeat | Topic::NodeInventory | Topic::TaskEvents | Topic::ServiceHealth => {
+                format!("{}.*", self.as_str())
+            }
+            _ => self.as_str().to_owned(),
+        }
+    }
+
+    /// The node id token of a per-node telemetry subject, if `subject` is one
+    /// of `self`'s (`orion.heartbeat.pi5` -> `pi5`).
+    pub fn node_of_subject<'a>(&self, subject: &'a str) -> Option<&'a str> {
+        let rest = subject.strip_prefix(self.as_str())?.strip_prefix('.')?;
+        (!rest.is_empty() && !rest.contains('.')).then_some(rest)
     }
 
     /// All control subjects an agent should subscribe to (one wildcard per node).

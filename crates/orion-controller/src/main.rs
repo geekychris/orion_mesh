@@ -578,19 +578,34 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// ORION-7: the node id in a telemetry payload must equal the node token of
+/// the subject it arrived on. NATS permissions bind each node's credentials to
+/// its own subjects, so a mismatch means one node is claiming to be another.
+fn publisher_matches(topic: Topic, subject: &str, payload_node: &str) -> bool {
+    let ok = topic.node_of_subject(subject) == Some(payload_node);
+    if !ok {
+        warn!(
+            subject,
+            payload_node, "dropping telemetry: payload node id does not match its subject"
+        );
+    }
+    ok
+}
+
 async fn subscribe_heartbeats(
     client: Client,
     store: Arc<Store>,
     nodes: NodeIdRegistry,
 ) -> Result<()> {
-    let mut sub = client
-        .subscribe(Topic::Heartbeat.as_str().to_owned())
-        .await?;
-    info!("subscribed to {}", Topic::Heartbeat.as_str());
+    let mut sub = client.subscribe(Topic::Heartbeat.wildcard()).await?;
+    info!("subscribed to {}", Topic::Heartbeat.wildcard());
     while let Some(msg) = sub.next().await {
         match serde_json::from_slice::<Envelope<Heartbeat>>(&msg.payload) {
             Ok(env) => {
                 let hb = env.payload;
+                if !publisher_matches(Topic::Heartbeat, &msg.subject, &hb.node_id.0) {
+                    continue;
+                }
                 nodes.set(&hb.node_id.0);
                 if let Err(e) = store.touch_node(&hb.node_id.0, &hb.agent_version).await {
                     warn!(error = ?e, "store touch_node failed");
@@ -603,14 +618,15 @@ async fn subscribe_heartbeats(
 }
 
 async fn subscribe_inventory(client: Client, store: Arc<Store>) -> Result<()> {
-    let mut sub = client
-        .subscribe(Topic::NodeInventory.as_str().to_owned())
-        .await?;
-    info!("subscribed to {}", Topic::NodeInventory.as_str());
+    let mut sub = client.subscribe(Topic::NodeInventory.wildcard()).await?;
+    info!("subscribed to {}", Topic::NodeInventory.wildcard());
     while let Some(msg) = sub.next().await {
         match serde_json::from_slice::<Envelope<NodeInventory>>(&msg.payload) {
             Ok(env) => {
                 let inv = env.payload;
+                if !publisher_matches(Topic::NodeInventory, &msg.subject, &inv.node_id.0) {
+                    continue;
+                }
                 let inv_json = match serde_json::to_string(&inv) {
                     Ok(s) => s,
                     Err(e) => {
@@ -859,6 +875,20 @@ struct DispatchOutcome {
     instance_id: Uuid,
 }
 
+/// The unsandboxed native runtime is admin-only (ORION-7). A missing scope
+/// (`None`: the auth layer did not run) fails closed.
+fn require_admin_for_native(
+    runtime: &Runtime,
+    scope: Option<orion_auth::Scope>,
+) -> Result<(), ApiError> {
+    if matches!(runtime, Runtime::Native { .. }) && scope != Some(orion_auth::Scope::Admin) {
+        return Err(ApiError::forbidden(
+            "dispatching a native-runtime workload requires an admin token",
+        ));
+    }
+    Ok(())
+}
+
 async fn dispatch_resource(
     State(state): State<AppState>,
     scope: Option<axum::Extension<orion_auth::Scope>>,
@@ -892,15 +922,7 @@ async fn dispatch_resource(
         _ => unreachable!(),
     };
 
-    // The unsandboxed native runtime is admin-only (ORION-7). A missing scope
-    // extension means the auth layer did not run: fail closed.
-    if matches!(runtime, Runtime::Native { .. })
-        && !matches!(scope, Some(axum::Extension(orion_auth::Scope::Admin)))
-    {
-        return Err(ApiError::forbidden(
-            "dispatching a native-runtime workload requires an admin token",
-        ));
-    }
+    require_admin_for_native(&runtime, scope.map(|axum::Extension(s)| s))?;
 
     let workload_kind = if kind == "Service" {
         WorkloadKind::Service
@@ -1324,7 +1346,7 @@ const RECONCILE_TICK_SECONDS: u64 = 5;
 // ============================================================ task events
 
 async fn subscribe_task_events(state: AppState) -> Result<()> {
-    let subject = Topic::TaskEvents.as_str().to_owned();
+    let subject = Topic::TaskEvents.wildcard();
     let mut sub = state.nats.subscribe(subject.clone()).await?;
     info!("subscribed to {subject}");
     while let Some(msg) = sub.next().await {
@@ -1336,6 +1358,9 @@ async fn subscribe_task_events(state: AppState) -> Result<()> {
             }
         };
         let ev = env.payload;
+        if !publisher_matches(Topic::TaskEvents, &msg.subject, &ev.node_id.0) {
+            continue;
+        }
         let (code, kind_str) = match ev.outcome {
             orion_bus::TaskOutcome::Succeeded { exit_code } => (exit_code, "succeeded"),
             orion_bus::TaskOutcome::Failed { exit_code, .. } => (exit_code, "failed"),
@@ -1489,7 +1514,7 @@ impl HealthRegistry {
 }
 
 async fn subscribe_service_health(state: AppState) -> Result<()> {
-    let subject = Topic::ServiceHealth.as_str().to_owned();
+    let subject = Topic::ServiceHealth.wildcard();
     let mut sub = state.nats.subscribe(subject.clone()).await?;
     info!("subscribed to {subject}");
     while let Some(msg) = sub.next().await {
@@ -1501,6 +1526,9 @@ async fn subscribe_service_health(state: AppState) -> Result<()> {
             }
         };
         let h = env.payload;
+        if !publisher_matches(Topic::ServiceHealth, &msg.subject, &h.node_id.0) {
+            continue;
+        }
         let instance_id = match Uuid::parse_str(&h.instance_id) {
             Ok(u) => u,
             Err(_) => continue,
@@ -2354,5 +2382,45 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         (self.status, self.message).into_response()
+    }
+}
+
+#[cfg(test)]
+mod native_gate_tests {
+    use super::*;
+    use orion_auth::Scope;
+
+    fn native() -> Runtime {
+        Runtime::Native {
+            exec: "/bin/true".into(),
+            args: vec![],
+            env: Default::default(),
+        }
+    }
+
+    fn docker() -> Runtime {
+        Runtime::Docker {
+            image: "alpine".into(),
+            args: vec![],
+            env: Default::default(),
+            ports: vec![],
+        }
+    }
+
+    #[test]
+    fn only_admin_may_dispatch_native() {
+        assert!(require_admin_for_native(&native(), Some(Scope::Admin)).is_ok());
+        assert!(require_admin_for_native(&native(), Some(Scope::Submit)).is_err());
+        assert!(require_admin_for_native(&native(), Some(Scope::Read)).is_err());
+    }
+
+    #[test]
+    fn missing_scope_fails_closed_for_native() {
+        assert!(require_admin_for_native(&native(), None).is_err());
+    }
+
+    #[test]
+    fn submit_may_dispatch_sandboxed_runtimes() {
+        assert!(require_admin_for_native(&docker(), Some(Scope::Submit)).is_ok());
     }
 }

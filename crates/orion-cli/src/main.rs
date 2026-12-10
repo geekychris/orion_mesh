@@ -109,6 +109,9 @@ enum Cmd {
     /// Generate Resource YAML (queue, service, task, schedule, processor) on stdout.
     #[command(name = "gen", subcommand)]
     Gen(cmd::generate::Sub),
+    /// Generate per-node NATS identities and the nats-server `authorization` block (ORION-7).
+    #[command(name = "nats-auth")]
+    NatsAuth(cmd::nats_auth::Args),
     /// Capability-aware service discovery — `orion find -r llm.min_vram_gb='{"gte":24}'`.
     Find(cmd::find::Args),
     /// Snapshot every resource to a file / restore from one. `orion snapshot create -o cluster.yaml`.
@@ -180,6 +183,7 @@ async fn main() -> Result<()> {
         Cmd::Json(a) => cmd::json::run(&ctx, a).await,
         Cmd::Queue(s) => cmd::queue::run(&ctx, s).await,
         Cmd::Gen(s) => cmd::generate::run(&ctx, s).await,
+        Cmd::NatsAuth(a) => cmd::nats_auth::run(a),
         Cmd::Find(a) => cmd::find::run(&ctx, a).await,
         Cmd::Snapshot(s) => cmd::snapshot::run(&ctx, s).await,
         Cmd::Up(a) => cmd::up::run(&ctx, a).await,

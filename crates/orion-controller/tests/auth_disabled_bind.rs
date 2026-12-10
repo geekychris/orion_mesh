@@ -34,3 +34,15 @@ fn disabled_auth_refused_on_non_loopback_bind() {
         "refusal must happen before connecting to NATS, got:\n{text}"
     );
 }
+
+#[test]
+fn disabled_auth_refused_on_ipv6_unspecified_bind() {
+    let (ok, text) = run("[::]:0");
+    assert!(!ok, "controller must exit non-zero");
+    let lower = text.to_lowercase();
+    assert!(
+        lower.contains("orion_auth_disabled") && lower.contains("loopback"),
+        "expected a refusal naming ORION_AUTH_DISABLED and loopback, got:\n{text}"
+    );
+    assert!(!text.contains("connecting to NATS"), "got:\n{text}");
+}

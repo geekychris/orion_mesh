@@ -61,6 +61,7 @@ impl Scope {
 /// accepts both `kind:` (the real tag) and `type:` and ignores case, expands
 /// YAML aliases/merge keys, scans every document, and treats an unparseable
 /// body that mentions "native" as native (fail closed).
+#[cfg(feature = "axum")]
 pub fn yaml_uses_native_runtime(body: &[u8]) -> bool {
     use serde::Deserialize;
     use serde_yaml_ng::Value;
@@ -349,7 +350,17 @@ pub mod http {
             let Ok(bytes) = axum::body::to_bytes(body, MAX_APPLY_BODY).await else {
                 return reject(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
-            if super::yaml_uses_native_runtime(&bytes) {
+            // Parsing up to MAX_APPLY_BODY of YAML is CPU work: keep it off
+            // the async worker threads. A failed join fails closed.
+            let native = tokio::task::spawn_blocking(move || {
+                let uses = super::yaml_uses_native_runtime(&bytes);
+                (uses, bytes)
+            })
+            .await;
+            let Ok((native, bytes)) = native else {
+                return reject(StatusCode::INTERNAL_SERVER_ERROR, "apply inspection failed");
+            };
+            if native {
                 return reject(
                     StatusCode::FORBIDDEN,
                     "the native runtime requires an admin token",
@@ -489,16 +500,13 @@ pub mod nats {
         validate_node_id(node_id)?;
         Ok(Permissions {
             publish: [
-                "orion.heartbeat".to_owned(),
-                "orion.node.inventory".into(),
-                "orion.capabilities".into(),
-                "orion.service.register".into(),
-                "orion.service.unregister".into(),
-                "orion.service.health".into(),
-                "orion.task.events".into(),
+                format!("orion.heartbeat.{node_id}"),
+                format!("orion.node.inventory.{node_id}"),
+                format!("orion.task.events.{node_id}"),
+                format!("orion.service.health.{node_id}"),
                 format!("orion.logs.{node_id}"),
                 format!("orion.metrics.{node_id}"),
-                "_INBOX.>".into(),
+                "_INBOX.>".to_owned(),
             ]
             .into(),
             subscribe: vec![format!("orion.control.{node_id}.>"), "_INBOX.>".into()],

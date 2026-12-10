@@ -29,7 +29,7 @@ Decisions are durable — when adding code, conform to these rather than re-liti
 ### Bus
 
 8. **Hybrid NATS namespace**: wide control plane + consolidated data plane.
-   - Data plane (consolidated): `orion.heartbeat` (slim), `orion.node.inventory` (full snapshot), `orion.capabilities`, `orion.service.register/unregister`, `orion.service.health`, `orion.task.events` (one stream with `TaskOutcome` variants), `orion.logs.{node_id}`, `orion.metrics.{node_id}`.
+   - Data plane (consolidated): `orion.heartbeat.{node_id}` (slim), `orion.node.inventory.{node_id}` (full snapshot), `orion.capabilities`, `orion.service.register/unregister`, `orion.service.health.{node_id}`, `orion.task.events.{node_id}` (one stream with `TaskOutcome` variants; ORION-7 appended the node id so NATS permissions can bind a node to its own subjects), `orion.logs.{node_id}`, `orion.metrics.{node_id}`.
    - Control plane (per-node): `orion.control.{node_id}.{run,stop,restart,drain}`.
    - `Topic::requires_jetstream()` marks `service.register/unregister`, `task.events`, and every `control.*` subject as durable. Heartbeat / inventory / capabilities / health / logs / metrics stay on core NATS.
 9. **`PROTOCOL_VERSION`** in the envelope. Bump only on incompatible wire-shape changes — adding a new topic or message type doesn't qualify.

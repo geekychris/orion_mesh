@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 orion-types.workspace = true
 orion-bus.workspace = true
+orion-auth = { workspace = true, default-features = false, features = ["nats"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

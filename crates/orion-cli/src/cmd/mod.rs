@@ -12,6 +12,7 @@ pub mod init;
 pub mod instances;
 pub mod json;
 pub mod logs;
+pub mod nats_auth;
 pub mod queue;
 pub mod run;
 pub mod schedules;
